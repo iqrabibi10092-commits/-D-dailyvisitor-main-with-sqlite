@@ -210,14 +210,17 @@ class ProviderHandler {
       final daysSet = <String>{};
       final shiftMap = <int, Map<String, dynamic>>{};
       final scheduleByDay = <String, List<Map<String, dynamic>>>{};
-      final dayShiftsFlat = <Map<String, dynamic>>[];
+      final dayShiftsMap = <String, List<int>>{};
+      final shiftLabelsMap = <String, String>{};
 
       for (final d in details) {
         final dayTitle = (d['day_title'] ?? '').toString().trim();
+        final shiftId = d['shift_id'] as int;
+        final shiftTitle = (d['shift_title'] ?? '').toString();
         final shiftObj = {
-          'shift_id': d['shift_id'],
-          'title': d['shift_title'],
-          'shift_title': d['shift_title'],
+          'shift_id': shiftId,
+          'title': shiftTitle,
+          'shift_title': shiftTitle,
           'from_time': _formatTimeHhMm(d['from_time']),
           'to_time': _formatTimeHhMm(d['to_time']),
         };
@@ -226,12 +229,15 @@ class ProviderHandler {
           scheduleByDay
               .putIfAbsent(dayTitle, () => <Map<String, dynamic>>[])
               .add(shiftObj);
-          dayShiftsFlat.add({
-            'day_title': dayTitle,
-            ...shiftObj,
-          });
+          final ids = dayShiftsMap.putIfAbsent(dayTitle, () => <int>[]);
+          if (!ids.contains(shiftId)) {
+            ids.add(shiftId);
+          }
         }
-        shiftMap[d['shift_id'] as int] = shiftObj;
+        shiftMap[shiftId] = shiftObj;
+        if (shiftTitle.isNotEmpty) {
+          shiftLabelsMap[shiftId.toString()] = shiftTitle;
+        }
       }
 
       final scheduleList = scheduleByDay.entries
@@ -260,8 +266,8 @@ class ProviderHandler {
         'active_commitments': commitmentCounts[pid] ?? 0,
         'available_days': daysSet.toList(),
         'shifts': shiftMap.values.toList(),
-        'shift_labels': shiftMap.values.map((s) => s['title'].toString()).toList(),
-        'day_shifts': dayShiftsFlat,
+        'shift_labels': shiftLabelsMap,
+        'day_shifts': dayShiftsMap,
         'schedule': scheduleList,
       };
     }).toList();
