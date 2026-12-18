@@ -17,7 +17,7 @@ class LocalDatabaseManager {
 
   static final LocalDatabaseManager instance = LocalDatabaseManager._();
 
-  static const int currentSchemaVersion = 1;
+  static const int currentSchemaVersion = 2;
   static const String dbFileName = 'daily_visitor.db';
 
   Database? _db;
@@ -28,7 +28,11 @@ class LocalDatabaseManager {
 
   /// Returns the active [Database] instance, opening the default persistent
   /// SQLite file if not yet opened.
-  Future<Database> getDatabase() async {
+  ///
+  /// Production callers should leave [allowInMemoryFallback] as `false` so
+  /// storage/permission errors surface to the UI instead of silently creating
+  /// an ephemeral in-memory database.
+  Future<Database> getDatabase({bool allowInMemoryFallback = false}) async {
     if (_db != null) return _db!;
     try {
       final docsDir = await getApplicationDocumentsDirectory();
@@ -36,8 +40,10 @@ class LocalDatabaseManager {
       final fullPath = p.join(docsDir.path, dbFileName);
       return openAtPath(fullPath);
     } catch (_) {
-      // Fallback for headless test environments where path_provider is unavailable.
-      return openInMemory();
+      if (allowInMemoryFallback) {
+        return openInMemory();
+      }
+      rethrow;
     }
   }
 
@@ -100,6 +106,40 @@ class LocalDatabaseManager {
     if (currentVersion < 1) {
       _migrateV1(db);
       db.execute('PRAGMA user_version = 1;');
+    }
+    if (currentVersion < 2) {
+      _migrateV2HashExistingPasswords(db);
+      db.execute('PRAGMA user_version = 2;');
+    }
+  }
+
+  void _migrateV2HashExistingPasswordsInTx(Database db) {
+    final users = db.select('SELECT user_id, user_password FROM Users;');
+    for (final row in users) {
+      final uid = row['user_id'] as int;
+      final rawPw = (row['user_password'] ?? '').toString();
+      if (rawPw.isNotEmpty && !PasswordHashHelper.isHashed(rawPw)) {
+        final hashed = PasswordHashHelper.hashPassword(rawPw);
+        db.execute(
+          'UPDATE Users SET user_password = ? WHERE user_id = ?;',
+          [hashed, uid],
+        );
+      }
+    }
+  }
+
+  void _migrateV2HashExistingPasswords(Database db) {
+    final users = db.select('SELECT user_id, user_password FROM Users;');
+    if (users.isEmpty) return;
+    db.execute('BEGIN IMMEDIATE;');
+    try {
+      _migrateV2HashExistingPasswordsInTx(db);
+      db.execute('COMMIT;');
+    } catch (e) {
+      try {
+        db.execute('ROLLBACK;');
+      } catch (_) {}
+      rethrow;
     }
   }
 
@@ -630,12 +670,27 @@ class LocalDatabaseManager {
       tables[table] = list;
       recordCounts[table] = list.length;
     }
+    final mediaFiles = <String, String>{};
+    final usersList = tables['Users'] ?? const [];
+    for (final u in usersList) {
+      final imgPath = u['user_image']?.toString();
+      if (imgPath == null || imgPath.trim().isEmpty) continue;
+      final localPath = LocalMediaHelper.resolveLocalPathSync(imgPath);
+      if (localPath == null) continue;
+      final f = File(localPath);
+      if (f.existsSync()) {
+        try {
+          mediaFiles[p.basename(localPath)] = base64Encode(f.readAsBytesSync());
+        } catch (_) {}
+      }
+    }
     return jsonEncode({
       'format': 'daily_visitor_sqlite_backup',
       'schema_version': currentSchemaVersion,
       'exported_at': DateTime.now().toUtc().toIso8601String(),
       'record_counts': recordCounts,
       'tables': tables,
+      if (mediaFiles.isNotEmpty) 'media_files': mediaFiles,
     });
   }
 
@@ -677,7 +732,20 @@ class LocalDatabaseManager {
       if (fkViolations.isNotEmpty) {
         throw StateError('Foreign key violation detected during backup restore.');
       }
+      _migrateV2HashExistingPasswordsInTx(db);
       db.execute('COMMIT;');
+      if (decoded['media_files'] is Map) {
+        final mediaMap = Map<String, dynamic>.from(decoded['media_files'] as Map);
+        for (final entry in mediaMap.entries) {
+          final targetPath = LocalMediaHelper.resolveLocalPathSync(entry.key);
+          if (targetPath == null) continue;
+          try {
+            final f = File(targetPath);
+            if (!f.parent.existsSync()) f.parent.createSync(recursive: true);
+            f.writeAsBytesSync(base64Decode(entry.value.toString()), flush: true);
+          } catch (_) {}
+        }
+      }
     } catch (e) {
       try {
         db.execute('ROLLBACK;');

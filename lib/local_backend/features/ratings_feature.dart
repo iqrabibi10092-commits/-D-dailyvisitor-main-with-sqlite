@@ -1,4 +1,4 @@
-﻿import 'package:sqlite3/sqlite3.dart';
+import 'package:sqlite3/sqlite3.dart';
 
 import '../api_router.dart';
 
@@ -152,11 +152,38 @@ class RatingsService {
       [attendanceId, raterUserId],
     );
     if (dupRes.isNotEmpty) {
+      final existingMap = Map<String, dynamic>.from(dupRes.first);
+      final existingComment = (existingMap['comment'] ?? '').toString();
+      if (existingComment.startsWith('Auto-feedback:')) {
+        final nowIso = DateTime.now().toUtc().toIso8601String();
+        final updRes = db.select(
+          '''
+          UPDATE DeliveryRatings
+          SET stars = ?, comment = ?, updated_at = ?
+          WHERE rating_id = ?
+          RETURNING *;
+          ''',
+          [parsedStars, cleanComment, nowIso, existingMap['rating_id']],
+        );
+        final saved = formatRatingRow({
+          ...Map<String, dynamic>.from(updRes.first),
+          'service_name': att['service_name'],
+          'delivery_date': att['delivery_date'],
+        });
+        final summary = getUserReputation(db, rateeUserId);
+        return LocalResponse(200, {
+          'success': true,
+          'message': 'Rating submitted successfully.',
+          'rating': saved,
+          'ratee_reputation':
+              summary.isSuccess ? summary.body['reputation'] : null,
+        });
+      }
       return LocalResponse(409, {
         'success': false,
         'message':
             'You have already rated this completed delivery. Please edit your existing rating instead.',
-        'rating': formatRatingRow(Map<String, dynamic>.from(dupRes.first)),
+        'rating': formatRatingRow(existingMap),
       });
     }
 

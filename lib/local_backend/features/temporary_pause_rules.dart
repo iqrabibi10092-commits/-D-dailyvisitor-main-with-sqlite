@@ -1,4 +1,4 @@
-﻿import 'dart:convert';
+import 'dart:convert';
 
 import 'package:sqlite3/sqlite3.dart';
 
@@ -114,7 +114,7 @@ class TemporaryPauseService {
     final displayService = (parent.isNotEmpty &&
             sub.isNotEmpty &&
             parent.toLowerCase() != sub.toLowerCase())
-        ? '$parent â€¢ $sub'
+        ? '$parent - $sub'
         : (sub.isNotEmpty ? sub : (parent.isNotEmpty ? parent : 'Service'));
 
     return {
@@ -378,7 +378,7 @@ class TemporaryPauseService {
     );
     if (dup.isNotEmpty) return;
 
-    final nowIso = DateTime.now().toUtc().toIso8601String();
+    final nowIso = AppClockHelper.getAppNowIso(db);
     db.execute(
       '''
       INSERT INTO Notifications (
@@ -617,14 +617,17 @@ class TemporaryPauseService {
 
         final displayService = formatted['display_service'];
         if (upperRole == 'RESIDENT') {
+          final resName =
+              (srRow['resident_name'] ?? actorUser['user_name'] ?? 'Resident')
+                  .toString()
+                  .trim();
           pendingNotifications.add({
             'userId': srRow['provider_user_id'],
             'senderUserId': userId,
             'requestId': reqId,
             'notificationType': 'ServicePaused',
-            'title': 'Service Temporarily Paused',
-            'message':
-                '${srRow['resident_name'] ?? actorUser['user_name']} temporarily paused $displayService from $fromDate to $toDate. Scheduled deliveries in this period are paused.',
+            'title': 'Resident Out of Station',
+            'message': '$resName will be out of station from $fromDate to $toDate.',
             'serviceDate': fromDate,
             'relatedId': inserted['pause_id'],
           });

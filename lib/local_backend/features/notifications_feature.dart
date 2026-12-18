@@ -1,4 +1,4 @@
-﻿import 'dart:convert';
+import 'dart:convert';
 
 import 'package:sqlite3/sqlite3.dart';
 
@@ -78,9 +78,21 @@ class NotificationsHandler {
     }
   }
 
+  static DateTime? _parseCreatedAtUtc(dynamic raw) {
+    if (raw == null) return null;
+    final s = raw.toString().trim();
+    if (s.isEmpty) return null;
+    // SQLite datetime('now') produces 'YYYY-MM-DD HH:MM:SS' in UTC without 'T'/'Z'.
+    final sqliteSpaceNoTz = RegExp(r'^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d+)?$');
+    final normalized = sqliteSpaceNoTz.hasMatch(s)
+        ? '${s.replaceFirst(' ', 'T')}Z'
+        : s;
+    return DateTime.tryParse(normalized)?.toUtc();
+  }
+
   static String _formatDisplayTimestamp(dynamic raw) {
     if (raw == null) return '';
-    final dt = DateTime.tryParse(raw.toString())?.toUtc();
+    final dt = _parseCreatedAtUtc(raw);
     if (dt == null) return raw.toString();
     const months = [
       'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
@@ -130,11 +142,21 @@ class NotificationsHandler {
     final rows = db.select(
       '''
       SELECT
-        n.notification_id, n.user_id, n.request_id, n.friend_request_id,
+        n.notification_id, n.user_id, n.request_id,
+        COALESCE(n.friend_request_id, rfr.friend_request_id) AS friend_request_id,
+        rfr.status AS friend_request_status,
         n.notification_type, n.title, n.message, n.is_read, n.created_at,
         substr(n.service_date, 1, 10) AS service_date,
         n.sender_user_id, n.related_notification_id,
+        rna.arrangement_id AS rna_arrangement_id,
         rna.status AS arrangement_status,
+        rna.shift_title AS rna_shift_title,
+        rna.requester_user_id AS rna_requester_user_id,
+        rna.recipient_user_id AS rna_recipient_user_id,
+        u_rna_req.user_name AS rna_requester_name,
+        u_rna_req.role AS rna_requester_role,
+        u_rna_rec.user_name AS rna_recipient_name,
+        u_rna_rec.role AS rna_recipient_role,
         strq.termination_id AS term_id, strq.status AS term_status, strq.reason AS term_reason,
         strq.initiator_user_id AS term_initiator_user_id, strq.initiator_role AS term_initiator_role,
         strq.recipient_user_id AS term_recipient_user_id, strq.recipient_role AS term_recipient_role,
@@ -142,7 +164,10 @@ class NotificationsHandler {
         strq.created_at AS term_created_at, strq.responded_at AS term_responded_at,
         sr.status AS request_status, sr.resident_id AS request_resident_id,
         sr.selected_days AS request_selected_days,
+        substr(sr.from_time, 1, 5) AS request_from_time,
+        substr(sr.to_time, 1, 5) AS request_to_time,
         s.name AS service_name,
+        s.unit AS service_unit,
         da.attendance_id AS da_attendance_id, da.attendance_status AS da_attendance_status,
         da.confirmation_deadline AS da_confirmation_deadline,
         da.billable_quantity AS da_billable_quantity, da.unit_price AS da_unit_price,
@@ -151,10 +176,13 @@ class NotificationsHandler {
         da.provider_confirmed AS da_provider_confirmed, da.provider_confirmed_at AS da_provider_confirmed_at,
         da.auto_confirmed_at AS da_auto_confirmed_at, da.dispute_reason AS da_dispute_reason,
         u_sender.user_name AS sender_user_name, u_sender.user_image AS sender_user_image,
+        u_prov.user_name AS provider_user_name,
         u_prov.user_image AS provider_user_image,
         u_res.user_name AS resident_user_name, u_res.user_image AS resident_user_image,
         addr_res.title AS resident_house_name, addr_res.area AS resident_area, addr_res.city AS resident_city,
         addr_res.latitude AS resident_lat, addr_res.longitude AS resident_lon,
+        addr_rec.title AS rna_rec_house_name, addr_rec.area AS rna_rec_area, addr_rec.city AS rna_rec_city,
+        addr_rec.latitude AS rna_rec_lat, addr_rec.longitude AS rna_rec_lon,
         prov_live.latitude AS prov_live_lat, prov_live.longitude AS prov_live_lon,
         prov_live.updated_at AS prov_live_updated_at,
         prov_hist.latitude AS prov_hist_lat, prov_hist.longitude AS prov_hist_lon,
@@ -167,7 +195,48 @@ class NotificationsHandler {
       LEFT JOIN Users u_prov ON sp.user_id = u_prov.user_id
       LEFT JOIN Users u_res ON sr.resident_id = u_res.user_id
       LEFT JOIN DeliveryAttendances da ON n.request_id = da.request_id AND n.service_date = da.delivery_date
-      LEFT JOIN ResidentNeighbourArrangements rna ON n.related_notification_id = rna.arrangement_id
+      LEFT JOIN ResidentNeighbourArrangements rna
+        ON rna.arrangement_id = COALESCE(
+          n.related_notification_id,
+          CASE
+            WHEN n.notification_type IN ('RequestAccepted', 'RequestRejected', 'AlternativeAccepted', 'AlternativeRejected')
+             AND (
+               n.title IN ('Friend Agreed to Receive', 'Friend Declined Request', 'Shared Service Accepted', 'Shared Service Declined', 'Delivery Sharing Accepted', 'Delivery Sharing Declined')
+               OR n.message LIKE '%receiving your delivery%'
+             )
+            THEN (
+              SELECT MAX(rna2.arrangement_id)
+              FROM ResidentNeighbourArrangements rna2
+              WHERE rna2.service_request_id = n.request_id
+                AND rna2.requester_user_id = n.user_id
+                AND (n.sender_user_id IS NULL OR rna2.recipient_user_id = n.sender_user_id)
+                AND substr(rna2.service_date, 1, 10) = substr(n.service_date, 1, 10)
+            )
+            ELSE NULL
+          END
+        )
+      LEFT JOIN Users u_rna_req ON rna.requester_user_id = u_rna_req.user_id
+      LEFT JOIN Users u_rna_rec ON rna.recipient_user_id = u_rna_rec.user_id
+      LEFT JOIN Addresses addr_rec ON addr_rec.address_id = (
+        SELECT a3.address_id FROM Addresses a3
+        WHERE a3.user_id = rna.recipient_user_id
+        ORDER BY CASE WHEN a3.latitude IS NOT NULL AND a3.longitude IS NOT NULL THEN 0 ELSE 1 END,
+                 a3.address_id DESC
+        LIMIT 1
+      )
+      LEFT JOIN ResidentFriendRequests rfr
+        ON rfr.friend_request_id = COALESCE(
+          n.friend_request_id,
+          CASE
+            WHEN n.notification_type = 'FriendRequest' AND n.sender_user_id IS NOT NULL THEN (
+              SELECT MAX(rfr2.friend_request_id)
+              FROM ResidentFriendRequests rfr2
+              WHERE rfr2.requester_user_id = n.sender_user_id
+                AND rfr2.recipient_user_id = n.user_id
+            )
+            ELSE NULL
+          END
+        )
       LEFT JOIN SubscriptionTerminationRequests strq
         ON n.related_notification_id = strq.termination_id
        AND n.notification_type IN ('TerminationRequested', 'TerminationApproved', 'TerminationRejected')
@@ -229,12 +298,24 @@ class NotificationsHandler {
       var scheduledDays = <String>[];
       var quantity = '';
       var shift = '';
+      var availStart = (row['request_from_time'] ?? '').toString().trim();
+      var availEnd = (row['request_to_time'] ?? '').toString().trim();
 
+      var parsedSelectedDaysMap = <String, dynamic>{};
       final rawSel = row['request_selected_days']?.toString();
       if (rawSel != null && (rawSel.startsWith('{') || rawSel.startsWith('['))) {
         try {
           final parsed = jsonDecode(rawSel);
           if (parsed is Map) {
+            parsedSelectedDaysMap = Map<String, dynamic>.from(parsed);
+            if (parsed['availability_start_time'] != null &&
+                parsed['availability_start_time'].toString().trim().isNotEmpty) {
+              availStart = parsed['availability_start_time'].toString().trim();
+            }
+            if (parsed['availability_end_time'] != null &&
+                parsed['availability_end_time'].toString().trim().isNotEmpty) {
+              availEnd = parsed['availability_end_time'].toString().trim();
+            }
             if (parsed['request_kind'] != null) {
               requestKind = parsed['request_kind'].toString();
             }
@@ -267,6 +348,9 @@ class NotificationsHandler {
                       : sh.toString();
                 }
               }
+            }
+            if (quantity.isEmpty && parsed['quantity'] != null) {
+              quantity = parsed['quantity'].toString();
             }
           }
         } catch (_) {}
@@ -306,7 +390,9 @@ class NotificationsHandler {
 
       Map<String, dynamic>? providerCoordinates;
       if (userRole == 'RESIDENT' &&
-          (mappedType == 'provider_near' || mappedType == 'provider_arrived')) {
+          (mappedType == 'provider_near' ||
+              mappedType == 'provider_arrived' ||
+              mappedType == 'service_paused')) {
         final liveLat = (row['prov_live_lat'] as num?)?.toDouble();
         final liveLon = (row['prov_live_lon'] as num?)?.toDouble();
         final liveTs = row['prov_live_updated_at'] != null
@@ -389,20 +475,305 @@ class NotificationsHandler {
         }
       }
 
+      // Role-aware enrichment for service-sharing notifications (both new and existing).
+      final rawNotifType = (row['notification_type'] ?? '').toString().trim();
+      final rawTitle = (row['title'] ?? '').toString().trim();
+      final rnaArrId = row['rna_arrangement_id'];
+      final isLegacySharingResponse =
+          (rawNotifType == 'RequestAccepted' || rawNotifType == 'RequestRejected') &&
+              (rnaArrId != null ||
+                  rawTitle == 'Friend Agreed to Receive' ||
+                  rawTitle == 'Friend Declined Request' ||
+                  msg.contains('receiving your delivery'));
+      final isProviderSharedDeliveryConfirmed =
+          rawNotifType == 'AlternativeAssigned' &&
+              userRole == 'PROVIDER' &&
+              (rnaArrId != null || rawTitle == 'Shared Delivery Confirmed');
+      final isSharingNotification = rawNotifType == 'AlternativeProposed' ||
+          rawNotifType == 'AlternativeAccepted' ||
+          rawNotifType == 'AlternativeRejected' ||
+          isLegacySharingResponse ||
+          isProviderSharedDeliveryConfirmed;
+
+      var effectiveTitle = rawTitle;
+      var effectiveMsg = msg;
+      String? sharingKind;
+      String? sharingAction;
+      String? sharingFormattedDates;
+      String? sharingTime;
+      String? sharingDeliveryAddress;
+      String? sharingOriginalProviderName;
+      String? sharingAlternativeProviderName;
+      String? sharingOriginalResidentName;
+      String? sharingReceivingResidentName;
+      String? sharingResidentName;
+      String? sharingNotes = parsedNotes.isNotEmpty ? parsedNotes : null;
+      String? sharingQty;
+      Map<String, dynamic>? sharingCoordsOverride;
+      var hideRegularDaysForSharing = false;
+
+      if (isSharingNotification) {
+        hideRegularDaysForSharing = true;
+        final sharedArrs = parsedSelectedDaysMap['shared_arrangements'] is Map
+            ? Map<String, dynamic>.from(
+                parsedSelectedDaysMap['shared_arrangements'] as Map,
+              )
+            : <String, dynamic>{};
+        final arrKey = (rnaArrId ?? row['related_notification_id'])?.toString();
+        final arrEntry = (arrKey != null && sharedArrs[arrKey] is Map)
+            ? Map<String, dynamic>.from(sharedArrs[arrKey] as Map)
+            : <String, dynamic>{};
+
+        final reqRole = (arrEntry['requester_role'] ??
+                row['rna_requester_role'] ??
+                '')
+            .toString()
+            .trim()
+            .toUpperCase();
+        final recRole = (arrEntry['recipient_role'] ??
+                row['rna_recipient_role'] ??
+                '')
+            .toString()
+            .trim()
+            .toUpperCase();
+
+        final bool isProviderSharing;
+        if (isProviderSharedDeliveryConfirmed) {
+          isProviderSharing = false;
+        } else if (reqRole == 'PROVIDER' || recRole == 'PROVIDER') {
+          isProviderSharing = true;
+        } else if (rawNotifType == 'AlternativeAccepted' ||
+            rawNotifType == 'AlternativeRejected') {
+          isProviderSharing = true;
+        } else if (reqRole == 'RESIDENT' && recRole == 'RESIDENT') {
+          isProviderSharing = false;
+        } else {
+          isProviderSharing = userRole == 'PROVIDER';
+        }
+
+        sharingKind = isProviderSharedDeliveryConfirmed
+            ? 'resident_sharing_confirmed'
+            : (isProviderSharing ? 'provider_sharing' : 'resident_sharing');
+        if (isProviderSharedDeliveryConfirmed) {
+          sharingAction = 'confirmed';
+        } else if (rawNotifType == 'AlternativeProposed') {
+          sharingAction = 'request';
+        } else if (rawNotifType == 'AlternativeAccepted' ||
+            rawNotifType == 'RequestAccepted') {
+          sharingAction = 'accepted';
+        } else {
+          sharingAction = 'rejected';
+        }
+
+        final dateList = <String>[];
+        if (arrEntry['selected_dates'] is List &&
+            (arrEntry['selected_dates'] as List).isNotEmpty) {
+          for (final d in (arrEntry['selected_dates'] as List)) {
+            final clean = JsonScheduleHelper.formatSqlDate(d);
+            if (clean != null && clean.isNotEmpty) dateList.add(clean);
+          }
+        } else if (serviceDateStr != null && serviceDateStr.isNotEmpty) {
+          dateList.add(serviceDateStr);
+        }
+        final formatted = AlternateAssignmentHelper.formatCalendarDates(dateList);
+        if (formatted.isNotEmpty) {
+          sharingFormattedDates = formatted;
+        }
+
+        final rawArrShift = (arrEntry['shift_title'] ?? row['rna_shift_title'] ?? '')
+            .toString()
+            .trim();
+        final timeWindow = (availStart.isNotEmpty && availEnd.isNotEmpty)
+            ? '$availStart - $availEnd'
+            : '';
+        if (rawArrShift.isNotEmpty &&
+            rawArrShift.toLowerCase() != 'alternative service') {
+          sharingTime = (timeWindow.isNotEmpty && !rawArrShift.contains(timeWindow))
+              ? '$rawArrShift ($timeWindow)'
+              : rawArrShift;
+        } else if (timeWindow.isNotEmpty) {
+          sharingTime = timeWindow;
+        } else if (shift.isNotEmpty) {
+          sharingTime = shift;
+        }
+
+        final arrAddr = (arrEntry['delivery_address'] ?? '').toString().trim();
+        final msgAddrMatch =
+            RegExp(r'Addr:\s*([^|\]]+)', caseSensitive: false).firstMatch(msg);
+        final msgAddr = msgAddrMatch?.group(1)?.trim() ?? '';
+        final resAddr = [
+          row['resident_house_name'],
+          row['resident_area'],
+          row['resident_city'],
+        ].where((v) => v != null && v.toString().trim().isNotEmpty).join(', ');
+        if (isProviderSharing) {
+          final resolved = arrAddr.isNotEmpty
+              ? arrAddr
+              : (msgAddr.isNotEmpty ? msgAddr : resAddr);
+          if (resolved.isNotEmpty) sharingDeliveryAddress = resolved;
+        } else {
+          final rnaRecAddr = [
+            row['rna_rec_house_name'],
+            row['rna_rec_area'],
+            row['rna_rec_city'],
+          ].where((v) => v != null && v.toString().trim().isNotEmpty).join(', ');
+          final recAddr = (arrEntry['recipient_address'] ?? '').toString().trim();
+          final resolved = arrAddr.isNotEmpty
+              ? arrAddr
+              : (msgAddr.isNotEmpty
+                  ? msgAddr
+                  : (recAddr.isNotEmpty ? recAddr : rnaRecAddr));
+          if (resolved.isNotEmpty) sharingDeliveryAddress = resolved;
+          if (isProviderSharedDeliveryConfirmed) {
+            final r2Lat = (row['rna_rec_lat'] as num?)?.toDouble();
+            final r2Lon = (row['rna_rec_lon'] as num?)?.toDouble();
+            if (r2Lat != null && r2Lon != null) {
+              sharingCoordsOverride = {
+                'latitude': r2Lat,
+                'longitude': r2Lon,
+              };
+            }
+          }
+        }
+
+        final arrQty = (arrEntry['quantity'] ?? '').toString().trim();
+        if (arrQty.isNotEmpty) sharingQty = arrQty;
+
+        final arrNotes = (arrEntry['instructions'] ?? '').toString().trim();
+        if (arrNotes.isNotEmpty) {
+          sharingNotes = arrNotes;
+        }
+
+        final svcName = (row['service_name'] ?? '').toString().trim();
+        final resName =
+            (arrEntry['resident_name'] ?? row['resident_user_name'] ?? '')
+                .toString()
+                .trim();
+        if (resName.isNotEmpty) sharingResidentName = resName;
+
+        if (isProviderSharing) {
+          final origProv = (arrEntry['requester_name'] ??
+                  row['rna_requester_name'] ??
+                  (sharingAction == 'request'
+                      ? row['sender_user_name']
+                      : row['provider_user_name']) ??
+                  '')
+              .toString()
+              .trim();
+          final altProv = (arrEntry['recipient_name'] ??
+                  row['rna_recipient_name'] ??
+                  (sharingAction != 'request' ? row['sender_user_name'] : '') ??
+                  '')
+              .toString()
+              .trim();
+          if (origProv.isNotEmpty) sharingOriginalProviderName = origProv;
+          if (altProv.isNotEmpty) sharingAlternativeProviderName = altProv;
+
+          final origLabel =
+              origProv.isNotEmpty ? origProv : 'Another provider';
+          final altLabel =
+              altProv.isNotEmpty ? altProv : 'The alternative provider';
+          final svcLabel = svcName.isNotEmpty ? svcName : 'this service';
+
+          if (sharingAction == 'request') {
+            effectiveTitle = 'Service Sharing Request';
+            effectiveMsg = resName.isNotEmpty
+                ? '$origLabel has asked you to provide $svcLabel for $resName on the selected date(s).'
+                : '$origLabel has asked you to provide $svcLabel on the selected date(s).';
+          } else if (sharingAction == 'accepted') {
+            effectiveTitle = 'Shared Service Accepted';
+            effectiveMsg = resName.isNotEmpty
+                ? '$altLabel has accepted your request and will provide $svcLabel for $resName on the selected date(s).'
+                : '$altLabel has accepted your request and will provide $svcLabel on the selected date(s).';
+          } else {
+            effectiveTitle = 'Shared Service Declined';
+            effectiveMsg =
+                '$altLabel has declined your request to provide $svcLabel on the selected date(s).';
+          }
+        } else {
+          final origRes = (arrEntry['requester_name'] ??
+                  row['rna_requester_name'] ??
+                  (sharingAction == 'request'
+                      ? row['sender_user_name']
+                      : row['resident_user_name']) ??
+                  '')
+              .toString()
+              .trim();
+          final recRes = (arrEntry['recipient_name'] ??
+                  row['rna_recipient_name'] ??
+                  (sharingAction != 'request' ? row['sender_user_name'] : '') ??
+                  '')
+              .toString()
+              .trim();
+          if (origRes.isNotEmpty) sharingOriginalResidentName = origRes;
+          if (recRes.isNotEmpty) sharingReceivingResidentName = recRes;
+
+          final origLabel = origRes.isNotEmpty ? origRes : 'A neighbour';
+          final recLabel = recRes.isNotEmpty ? recRes : 'Your neighbour';
+          final svcLabel = svcName.isNotEmpty ? svcName : 'service';
+
+          if (isProviderSharedDeliveryConfirmed) {
+            effectiveTitle = 'Shared Delivery Confirmed';
+            final dLabel =
+                sharingFormattedDates ?? serviceDateStr ?? 'the selected date(s)';
+            effectiveMsg =
+                '$origLabel has shared their $svcLabel delivery with $recLabel for $dLabel.';
+          } else if (sharingAction == 'request') {
+            effectiveTitle = 'Delivery Sharing Request';
+            final dLabel =
+                sharingFormattedDates ?? serviceDateStr ?? 'the selected date(s)';
+            effectiveMsg =
+                '$origLabel wants you to receive their $svcLabel delivery on $dLabel.';
+          } else if (sharingAction == 'accepted') {
+            effectiveTitle = 'Delivery Sharing Accepted';
+            effectiveMsg =
+                '$recLabel has agreed to receive your $svcLabel delivery on the selected date(s).';
+          } else {
+            effectiveTitle = 'Delivery Sharing Declined';
+            effectiveMsg =
+                '$recLabel has declined your request to receive your $svcLabel delivery on the selected date(s).';
+          }
+        }
+      }
+
       return {
         'notification_id': row['notification_id'],
         'user_id': row['user_id'],
         'request_id': row['friend_request_id'] ?? row['request_id'],
         'friend_request_id': row['friend_request_id'],
+        'friend_request_status': row['friend_request_status'],
         'notification_type': row['notification_type'],
         'type': mappedType,
-        'title': row['title'] ?? '',
-        'message': msg,
+        'title': effectiveTitle,
+        'message': effectiveMsg,
+        if (sharingKind != null) 'sharing_kind': sharingKind,
+        if (sharingAction != null) 'sharing_action': sharingAction,
+        if (sharingFormattedDates != null)
+          'sharing_formatted_dates': sharingFormattedDates,
+        if (sharingTime != null) 'sharing_time': sharingTime,
+        if (sharingDeliveryAddress != null)
+          'sharing_delivery_address': sharingDeliveryAddress,
+        if (sharingOriginalProviderName != null)
+          'sharing_original_provider_name': sharingOriginalProviderName,
+        if (sharingAlternativeProviderName != null)
+          'sharing_alternative_provider_name': sharingAlternativeProviderName,
+        if (sharingOriginalResidentName != null)
+          'sharing_original_resident_name': sharingOriginalResidentName,
+        if (sharingReceivingResidentName != null)
+          'sharing_receiving_resident_name': sharingReceivingResidentName,
+        if (sharingResidentName != null)
+          'sharing_resident_name': sharingResidentName,
         'is_read': row['is_read'] == 1 || row['is_read'] == true,
-        'resident_coordinates': residentCoordinates,
+        'resident_coordinates': isProviderSharedDeliveryConfirmed
+            ? sharingCoordsOverride
+            : residentCoordinates,
         'provider_coordinates': providerCoordinates,
         'distance_meters': distanceMeters,
         'created_at': _formatDisplayTimestamp(row['created_at']),
+        'created_at_iso': _parseCreatedAtUtc(row['created_at'])?.toIso8601String() ??
+            row['created_at']?.toString(),
+        'created_at_ms':
+            _parseCreatedAtUtc(row['created_at'])?.millisecondsSinceEpoch ?? 0,
         'proposal_date': serviceDateStr,
         'service_date': serviceDateStr,
         'sender_user_id': effectiveSenderId,
@@ -422,11 +793,27 @@ class NotificationsHandler {
         'proposed_provider_name': row['sender_user_name'],
         'proposed_provider_image': row['sender_user_image'],
         'service_name': row['service_name'],
-        'quantity': parsedQty.isNotEmpty ? parsedQty : null,
-        'delivery_days': parsedDaysStr.isNotEmpty ? parsedDaysStr : null,
-        'delivery_address': parsedAddr.isNotEmpty ? parsedAddr : null,
-        'notes': parsedNotes.isNotEmpty ? parsedNotes : null,
+        'unit': row['service_unit'],
+        'quantity': (sharingQty != null && sharingQty.isNotEmpty)
+            ? sharingQty
+            : (parsedQty.isNotEmpty ? parsedQty : null),
+        'delivery_days': hideRegularDaysForSharing
+            ? null
+            : (parsedDaysStr.isNotEmpty ? parsedDaysStr : null),
+        'delivery_address': hideRegularDaysForSharing
+            ? sharingDeliveryAddress
+            : (parsedAddr.isNotEmpty ? parsedAddr : null),
+        'notes': hideRegularDaysForSharing
+            ? sharingNotes
+            : (parsedNotes.isNotEmpty ? parsedNotes : null),
         'shift': shift.isNotEmpty ? shift : null,
+        'from_time': availStart.isNotEmpty ? availStart : null,
+        'to_time': availEnd.isNotEmpty ? availEnd : null,
+        'availability_start_time': availStart.isNotEmpty ? availStart : null,
+        'availability_end_time': availEnd.isNotEmpty ? availEnd : null,
+        'time_window': (availStart.isNotEmpty && availEnd.isNotEmpty)
+            ? '$availStart - $availEnd'
+            : null,
         'request_status': effectiveRequestStatus,
         'request_kind': requestKind,
         'selected_dates': normalizedSelectedDates,
@@ -479,6 +866,16 @@ class NotificationsHandler {
         'termination_responded_at': row['term_responded_at']?.toString(),
       };
     }).toList();
+
+    // Sort by actual creation timestamp DESC, then notification_id DESC for stable tie-breaking.
+    formattedNotifications.sort((a, b) {
+      final tsA = (a['created_at_ms'] as int?) ?? 0;
+      final tsB = (b['created_at_ms'] as int?) ?? 0;
+      if (tsA != tsB) return tsB.compareTo(tsA);
+      final idA = int.tryParse((a['notification_id'] ?? '').toString()) ?? 0;
+      final idB = int.tryParse((b['notification_id'] ?? '').toString()) ?? 0;
+      return idB.compareTo(idA);
+    });
 
     final unreadCount =
         formattedNotifications.where((n) => n['is_read'] != true).length;

@@ -29,6 +29,11 @@ class ProviderHandler {
   }
 
   static int _resolveProviderUserId(Database db, int idOrProviderId) {
+    final userRes = db.select(
+      "SELECT user_id FROM Users WHERE user_id = ? AND UPPER(role) = 'PROVIDER' LIMIT 1;",
+      [idOrProviderId],
+    );
+    if (userRes.isNotEmpty) return idOrProviderId;
     final spRes = db.select(
       'SELECT user_id FROM ServiceProviders WHERE provider_id = ? LIMIT 1;',
       [idOrProviderId],
@@ -978,22 +983,38 @@ class ProviderHandler {
         sr.sub_service_id,
         sr.status,
         substr(sr.start_date, 1, 10) AS start_date,
+        sr.created_at,
         sr.selected_days,
+        substr(sr.from_time, 1, 5) AS from_time,
+        substr(sr.to_time, 1, 5) AS to_time,
         sr.service_price,
         sr.price_unit,
         u.user_name AS resident_name,
         u.contact_no AS resident_phone,
         u.user_email AS resident_email,
-        a.area AS resident_address,
+        u.gender AS resident_gender,
+        u.user_image AS resident_image,
+        a.address_id,
+        a.title AS address_title,
+        a.area AS resident_area,
+        a.city AS resident_city,
+        a.province AS resident_province,
+        a.country AS resident_country,
+        a.location_type AS resident_location_type,
         a.latitude AS resident_lat,
         a.longitude AS resident_lon,
-        u.user_image AS resident_image,
         s.name AS sub_service_name,
         s.service_name,
         s.unit
       FROM ServiceRequests sr
       INNER JOIN Users u ON sr.resident_id = u.user_id
-      LEFT JOIN Addresses a ON u.user_id = a.user_id
+      LEFT JOIN Addresses a ON a.address_id = (
+        SELECT a2.address_id FROM Addresses a2
+        WHERE a2.user_id = u.user_id
+        ORDER BY CASE WHEN a2.latitude IS NOT NULL AND a2.longitude IS NOT NULL THEN 0 ELSE 1 END,
+                 a2.address_id DESC
+        LIMIT 1
+      )
       INNER JOIN SubService s ON sr.sub_service_id = s.Id
       WHERE sr.provider_id IN ($placeholders)
         AND UPPER(sr.status) IN ('ACCEPTED', 'ACTIVE')
@@ -1002,9 +1023,143 @@ class ProviderHandler {
       allIds,
     );
 
-    final customers = rows.map((r) => Map<String, dynamic>.from(r)).toList();
+    final liveRows = db.select(
+      '''
+      SELECT latitude, longitude, accuracy, updated_at
+      FROM ProviderLiveLocation
+      WHERE provider_user_id = ?
+      LIMIT 1;
+      ''',
+      [resolvedUserId],
+    );
+    final provLoc = liveRows.isNotEmpty
+        ? Map<String, dynamic>.from(liveRows.first)
+        : null;
+    final provLat = (provLoc?['latitude'] as num?)?.toDouble();
+    final provLon = (provLoc?['longitude'] as num?)?.toDouble();
+
+    final todayDate = AppClockHelper.getAppDateStr(db);
+    final geofenceRows = db.select(
+      '''
+      SELECT resident_user_id, is_inside, last_distance_meters, last_transition_time
+      FROM ProviderGeofenceState
+      WHERE provider_user_id = ? AND substr(service_date, 1, 10) = ?;
+      ''',
+      [resolvedUserId, todayDate],
+    );
+    final geofenceByRes = <int, Map<String, dynamic>>{};
+    for (final g in geofenceRows) {
+      geofenceByRes[g['resident_user_id'] as int] = Map<String, dynamic>.from(g);
+    }
+
+    final customersMap = <int, Map<String, dynamic>>{};
+    for (final raw in rows) {
+      final r = Map<String, dynamic>.from(raw);
+      final resId = r['resident_id'] as int;
+      final resLat = (r['resident_lat'] as num?)?.toDouble();
+      final resLon = (r['resident_lon'] as num?)?.toDouble();
+
+      final customer = customersMap.putIfAbsent(resId, () {
+        final fullAddr = [
+          r['address_title'],
+          r['resident_area'],
+          r['resident_city'],
+        ].where((v) => v != null && v.toString().trim().isNotEmpty).join(', ');
+
+        final gs = geofenceByRes[resId];
+        String geofenceStatus = 'unknown';
+        int? distMeters;
+        String? lastTransition;
+        if (gs != null) {
+          final isInside = gs['is_inside'] == 1 || gs['is_inside'] == true;
+          geofenceStatus = isInside ? 'inside' : 'outside';
+          distMeters = (gs['last_distance_meters'] as num?)?.toInt() ??
+              ((provLat != null && provLon != null && resLat != null && resLon != null)
+                  ? GeoHelper.calculateDistanceMeters(provLat, provLon, resLat, resLon)
+                  : null);
+          lastTransition = gs['last_transition_time']?.toString();
+        } else if (provLat != null && provLon != null && resLat != null && resLon != null) {
+          distMeters = GeoHelper.calculateDistanceMeters(provLat, provLon, resLat, resLon);
+          if (distMeters != null) {
+            geofenceStatus = distMeters <= 500 ? 'inside' : 'outside';
+          }
+        }
+
+        return {
+          'resident_id': resId,
+          'resident_name': r['resident_name'],
+          'resident_email': r['resident_email'],
+          'resident_contact': r['resident_phone'],
+          'resident_phone': r['resident_phone'],
+          'resident_gender': r['resident_gender'],
+          'resident_image': r['resident_image'],
+          'resident_address': fullAddr,
+          'resident_lat': resLat,
+          'resident_lon': resLon,
+          'geofence_status': geofenceStatus,
+          'distance_meters': distMeters,
+          'last_transition_time': lastTransition,
+          'address': {
+            'address_id': r['address_id'],
+            'title': r['address_title'],
+            'house_name': r['address_title'],
+            'area': r['resident_area'],
+            'city': r['resident_city'],
+            'province': r['resident_province'],
+            'country': r['resident_country'],
+            'location_type': r['resident_location_type'],
+            'latitude': resLat,
+            'longitude': resLon,
+            'formatted_address':
+                fullAddr.isNotEmpty ? fullAddr : 'Address not available',
+          },
+          'services': <Map<String, dynamic>>[],
+        };
+      });
+
+      final parsed = JsonScheduleHelper.parseSelectedDaysSafe(r['selected_days']);
+      final daysList = (parsed['days'] is List) ? parsed['days'] as List : const [];
+      final dayNames = daysList
+          .map((d) => d is Map ? (d['day_title'] ?? d['day'] ?? '').toString().trim() : d.toString().trim())
+          .where((s) => s.isNotEmpty)
+          .toList();
+      String? shiftTitle;
+      String? qtyStr;
+      if (daysList.isNotEmpty && daysList.first is Map) {
+        final fd = daysList.first as Map;
+        if (fd['quantity'] != null) qtyStr = fd['quantity'].toString();
+        if (fd['shifts'] is List && (fd['shifts'] as List).isNotEmpty) {
+          final sh = (fd['shifts'] as List).first;
+          shiftTitle = sh is Map ? sh['title']?.toString() : sh.toString();
+        }
+      }
+
+      (customer['services'] as List<Map<String, dynamic>>).add({
+        'request_id': r['request_id'],
+        'service_name': r['sub_service_name'],
+        'parent_service': r['service_name'],
+        'display_service': r['sub_service_name'] ?? r['service_name'] ?? 'Service',
+        'subservice_unit': r['unit'] ?? '',
+        'status': r['status'],
+        'start_date': r['start_date'],
+        'created_at': r['created_at'],
+        'service_price': r['service_price'],
+        'price_unit': r['price_unit'] ?? r['unit'],
+        'request_kind': (parsed['request_kind'] ?? 'Regular').toString(),
+        'shift': shiftTitle,
+        'from_time': r['from_time'],
+        'to_time': r['to_time'],
+        'delivery_days': dayNames,
+        'quantity': qtyStr,
+      });
+    }
+
+    final customers = customersMap.values.toList();
     return LocalResponse(200, {
       'success': true,
+      'provider_id': resolvedUserId,
+      'provider_location': provLoc,
+      'total_customers': customers.length,
       'customers': customers,
       'count': customers.length,
     });

@@ -1,4 +1,4 @@
-﻿import 'package:sqlite3/sqlite3.dart';
+import 'package:sqlite3/sqlite3.dart';
 
 import '../helpers/app_helpers.dart';
 import '../helpers/date_and_sharing_helpers.dart';
@@ -234,7 +234,7 @@ class ProximityService {
     final todayPakistanDate = snap['app_date'] as String;
     final currentTimeStr = snap['app_time'] as String;
     final todayDayName = GeoHelper.getDayNameFromDateString(todayPakistanDate);
-    final nowIso = DateTime.now().toUtc().toIso8601String();
+    final nowIso = AppClockHelper.getAppNowIso(db);
 
     final spOwnedRes = db.select(
       'SELECT provider_id FROM ServiceProviders WHERE user_id = ?;',

@@ -453,9 +453,12 @@ class LocalBackendRouter {
         final uid = rest.length >= 2
             ? int.tryParse(rest[1])
             : int.tryParse(query['resident_id'] ?? query['user_id'] ?? '');
+        final authUid =
+            int.tryParse((headers['x-user-id'] ?? headers['user-id'] ?? '').trim());
         return ResidentMyServicesHandler.getResidentServices(
           db,
           paramResidentId: uid,
+          authUserId: authUid,
           query: query,
         );
       }
@@ -463,9 +466,12 @@ class LocalBackendRouter {
         final uid = rest.length >= 2
             ? int.tryParse(rest[1])
             : int.tryParse(query['user_id'] ?? '');
+        final authUid =
+            int.tryParse((headers['x-user-id'] ?? headers['user-id'] ?? '').trim());
         return ResidentMyServicesHandler.getResidentServices(
           db,
           paramResidentId: uid,
+          authUserId: authUid,
           query: query,
         );
       }
@@ -522,6 +528,28 @@ class LocalBackendRouter {
           rest[0] == 'requests' &&
           (method == 'PUT' || method == 'PATCH')) {
         return ResidentRequestsHandler.updateServiceRequest(
+          db,
+          requestId: int.tryParse(rest[1]) ?? 0,
+          headers: headers,
+          body: body,
+        );
+      }
+      if (rest.length == 3 &&
+          rest[0] == 'requests' &&
+          rest[2] == 'skip-dates' &&
+          method == 'POST') {
+        return ResidentRequestsHandler.skipDeliveryDates(
+          db,
+          requestId: int.tryParse(rest[1]) ?? 0,
+          headers: headers,
+          body: body,
+        );
+      }
+      if (rest.length == 3 &&
+          rest[0] == 'requests' &&
+          rest[2] == 'resume-dates' &&
+          method == 'POST') {
+        return ResidentRequestsHandler.resumeDeliveryDates(
           db,
           requestId: int.tryParse(rest[1]) ?? 0,
           headers: headers,
@@ -990,23 +1018,67 @@ class LocalBackendRouter {
 
     // 14. /api/friends/*
     if (module == 'friends') {
+      final headerUserId = headers['x-user-id'] ?? headers['user-id'];
+      final effectiveQuery = (query['user_id'] == null || query['user_id']!.isEmpty) &&
+              headerUserId != null &&
+              headerUserId.isNotEmpty
+          ? {...query, 'user_id': headerUserId}
+          : query;
       if (rest.length == 1 && rest[0] == 'nearby' && method == 'GET') {
-        return FriendsHandler.getNearbyResidents(db, query);
+        return FriendsHandler.getNearbyResidents(db, effectiveQuery);
       }
       if (rest.length == 1 && rest[0] == 'accepted' && method == 'GET') {
-        return FriendsHandler.getAcceptedFriends(db, query);
+        return FriendsHandler.getAcceptedFriends(db, effectiveQuery);
       }
       if (rest.length == 1 && rest[0] == 'request' && method == 'POST') {
-        return FriendsHandler.sendFriendRequest(db, body);
+        return FriendsHandler.sendFriendRequest(db, {
+          ...body,
+          if (body['user_id'] == null &&
+              body['requester_user_id'] == null &&
+              headerUserId != null &&
+              headerUserId.isNotEmpty)
+            'user_id': int.tryParse(headerUserId) ?? headerUserId,
+        });
       }
       if (rest.length == 1 && rest[0] == 'respond' && method == 'POST') {
-        return FriendsHandler.respondToFriendRequest(db, body);
+        return FriendsHandler.respondToFriendRequest(db, {
+          ...body,
+          if (body['user_id'] == null &&
+              headerUserId != null &&
+              headerUserId.isNotEmpty)
+            'user_id': int.tryParse(headerUserId) ?? headerUserId,
+        });
       }
       if (rest.length == 1 && rest[0] == 'share-service' && method == 'POST') {
-        return FriendsHandler.shareService(db, body);
+        return FriendsHandler.shareService(db, {
+          ...body,
+          if (body['owner_user_id'] == null &&
+              body['requester_user_id'] == null &&
+              body['user_id'] == null &&
+              headerUserId != null &&
+              headerUserId.isNotEmpty)
+            'user_id': int.tryParse(headerUserId) ?? headerUserId,
+        });
       }
       if (rest.length == 1 && rest[0] == 'respond-service' && method == 'POST') {
-        return FriendsHandler.respondToSharedService(db, body);
+        return FriendsHandler.respondToSharedService(db, {
+          ...body,
+          if (body['user_id'] == null &&
+              headerUserId != null &&
+              headerUserId.isNotEmpty)
+            'user_id': int.tryParse(headerUserId) ?? headerUserId,
+        });
+      }
+      if (rest.length == 1 && rest[0] == 'assign-alternative' && method == 'POST') {
+        return ProviderVisitsHandler.proposeAlternativeProvider(
+          db,
+          requestId: int.tryParse((body['request_id'] ?? '').toString()) ?? 0,
+          body: {
+            ...body,
+            if (body['provider_user_id'] == null && headerUserId != null)
+              'provider_user_id': int.tryParse(headerUserId) ?? headerUserId,
+          },
+        );
       }
       if (rest.length == 3 &&
           rest[0] == 'arrangement' &&
@@ -1024,10 +1096,10 @@ class LocalBackendRouter {
         );
       }
       if (rest.length == 1 && rest[0] == 'user-services' && method == 'GET') {
-        return FriendsHandler.getUserServicesForSharing(db, query);
+        return FriendsHandler.getUserServicesForSharing(db, effectiveQuery);
       }
       if (rest.length == 1 && rest[0] == 'shared-services' && method == 'GET') {
-        return FriendsHandler.getSharedServices(db, query);
+        return FriendsHandler.getSharedServices(db, effectiveQuery);
       }
     }
 

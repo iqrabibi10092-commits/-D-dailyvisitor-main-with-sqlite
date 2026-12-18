@@ -396,6 +396,30 @@ class ServiceScheduleHelper {
       } catch (_) {}
     }
 
+    if (service['is_shared_service'] == true) {
+      if (service['selected_dates'] is List &&
+          (service['selected_dates'] as List).isNotEmpty) {
+        final targetDateStr = '${targetDate.year.toString().padLeft(4, '0')}-'
+            '${targetDate.month.toString().padLeft(2, '0')}-'
+            '${targetDate.day.toString().padLeft(2, '0')}';
+        final allowedDates = (service['selected_dates'] as List)
+            .map((e) => e.toString().trim())
+            .where((s) => s.length >= 10)
+            .map((s) => s.substring(0, 10))
+            .toSet();
+        return allowedDates.contains(targetDateStr);
+      }
+      final endDateStr = (service['end_date'] ?? service['expiry_date'])?.toString();
+      if (endDateStr != null && endDateStr.isNotEmpty) {
+        try {
+          final endDate = DateTime.parse(endDateStr);
+          final dateOnly = DateTime(targetDate.year, targetDate.month, targetDate.day);
+          final endOnly = DateTime(endDate.year, endDate.month, endDate.day);
+          if (dateOnly.isAfter(endOnly)) return false;
+        } catch (_) {}
+      }
+    }
+
     if (_isOneTimeService(service)) {
       final oneTimeDateStr = _resolveOneTimeDateStr(service);
       if (oneTimeDateStr != null) {
@@ -413,8 +437,14 @@ class ServiceScheduleHelper {
 
     // Check if any schedule entry matches target day
     final matchingDays = schedule.where((d) {
-      final dayTitle = (d['day_title'] ?? '').toString().toLowerCase();
-      return dayTitle == targetDayName;
+      final dayTitle = (d['day_title'] ?? d['day'] ?? d['name'] ?? '')
+          .toString()
+          .trim()
+          .toLowerCase();
+      return dayTitle == targetDayName ||
+          dayTitle == 'every day' ||
+          dayTitle == 'everyday' ||
+          dayTitle == 'all days';
     }).toList();
 
     if (matchingDays.isEmpty) {
@@ -493,11 +523,13 @@ class ServiceScheduleHelper {
             (d['day_title'] ?? '').toString().toLowerCase() == targetDayName).toList();
         final dayObj = dayMatches.isNotEmpty ? dayMatches.first : null;
         
-        final quantity = dayObj?['quantity']?.toString();
-        final unit = service['price_unit'] ?? service['unit'] ?? '';
+        final quantity = dayObj?['quantity']?.toString().trim();
+        final unit = (service['price_unit'] ?? service['unit'] ?? '').toString().trim();
         final quantityDisplay = (quantity != null && quantity.isNotEmpty)
-            ? '$quantity $unit'.trim()
-            : (service['unit'] != null ? '1 ${service['unit']}' : '');
+            ? (unit.isNotEmpty && !quantity.toLowerCase().contains(unit.toLowerCase())
+                ? '$quantity $unit'.trim()
+                : quantity)
+            : (unit.isNotEmpty ? '1 $unit' : '');
 
         // Determine today's visit status and alternative provider if available
         String deliveryStatus = normalizeStatus(service['status']);
@@ -572,9 +604,14 @@ class ServiceScheduleHelper {
 
             occurrences.add({
               'is_extra': false,
+              'request_id': service['request_id'],
+              'is_shared_service': isSharedService,
+              'shared_by_name': service['shared_by_name'],
+              'arrangement_id': service['arrangement_id'],
               'service_name': service['service_name'] ?? 'Service',
               'subservice_name': service['subservice_name'] ?? '',
               'provider_name': providerName,
+              'provider_image': service['provider_image'],
               'provider_contact': service['provider_contact'] ?? '',
               'shift': sTitle,
               'time_window': sTimeWindow.isNotEmpty ? sTimeWindow : formatTimeWindow(service, dayObj),
@@ -590,9 +627,14 @@ class ServiceScheduleHelper {
         } else {
           occurrences.add({
             'is_extra': false,
+            'request_id': service['request_id'],
+            'is_shared_service': isSharedService,
+            'shared_by_name': service['shared_by_name'],
+            'arrangement_id': service['arrangement_id'],
             'service_name': service['service_name'] ?? 'Service',
             'subservice_name': service['subservice_name'] ?? '',
             'provider_name': providerName,
+            'provider_image': service['provider_image'],
             'provider_contact': service['provider_contact'] ?? '',
             'shift': 'Morning',
             'time_window': formatTimeWindow(service, dayObj),

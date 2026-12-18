@@ -4,9 +4,11 @@ import 'package:flutter/material.dart';
 
 import '../../services/api_service.dart';
 import '../../services/global.dart';
+import '../../services/notification_sort_helper.dart';
 import '../../widgets/profile_avatar.dart';
 import '../../widgets/termination_notification_card.dart';
 import '../../widgets/user_reputation_sheet.dart';
+import 'provider_visits.dart';
 
 typedef ProviderNotificationsApiGet = Future<dynamic> Function(
   String endpoint, {
@@ -68,14 +70,15 @@ class _ProviderNotificationsState extends State<ProviderNotifications> {
         throw Exception('Notifications were not returned by the server.');
       }
       if (!mounted) return;
+      final sorted = NotificationSortHelper.sortNewestFirst(
+        items.whereType<Map>().map(
+          (item) => Map<String, dynamic>.from(item),
+        ),
+      );
       setState(() {
         notifications
           ..clear()
-          ..addAll(
-            items.whereType<Map>().map(
-              (item) => Map<String, dynamic>.from(item),
-            ),
-          );
+          ..addAll(sorted);
         isLoading = false;
         errorMessage = null;
       });
@@ -90,7 +93,10 @@ class _ProviderNotificationsState extends State<ProviderNotifications> {
   }
 
   Future<void> acceptRequest(Map<String, dynamic> notification) async {
-    final requestId = int.tryParse(notification['request_id']?.toString() ?? '');
+    final requestId = int.tryParse(
+      (notification['friend_request_id'] ?? notification['request_id'] ?? '')
+          .toString(),
+    );
     final userId = currentUser?.userId;
     if (requestId == null || userId == null) {
       _showMessage('This service request is invalid.');
@@ -124,7 +130,10 @@ class _ProviderNotificationsState extends State<ProviderNotifications> {
     String action, // 'accept' or 'reject'
   ) async {
     final userId = currentUser?.userId;
-    final requestId = int.tryParse(notification['request_id']?.toString() ?? '');
+    final requestId = int.tryParse(
+      (notification['friend_request_id'] ?? notification['request_id'] ?? '')
+          .toString(),
+    );
     final serviceDate = notification['service_date']?.toString() ?? notification['proposal_date']?.toString();
     final arrangementId = int.tryParse(notification['related_notification_id']?.toString() ?? '');
 
@@ -167,7 +176,10 @@ class _ProviderNotificationsState extends State<ProviderNotifications> {
     String action, // 'accept' or 'reject'
   ) async {
     final userId = currentUser?.userId;
-    final requestId = int.tryParse(notification['request_id']?.toString() ?? '');
+    final requestId = int.tryParse(
+      (notification['friend_request_id'] ?? notification['request_id'] ?? '')
+          .toString(),
+    );
     if (userId == null || requestId == null) {
       _showMessage('Unable to identify friend request.');
       return;
@@ -250,7 +262,10 @@ class _ProviderNotificationsState extends State<ProviderNotifications> {
     String action, // 'accept' or 'reject'
   ) async {
     final provider = currentUser;
-    final requestId = int.tryParse(notification['request_id']?.toString() ?? '');
+    final requestId = int.tryParse(
+      (notification['friend_request_id'] ?? notification['request_id'] ?? '')
+          .toString(),
+    );
     if (provider == null || requestId == null || dateStr.isEmpty) return;
 
     final opKey = '${requestId}_$dateStr';
@@ -283,7 +298,10 @@ class _ProviderNotificationsState extends State<ProviderNotifications> {
   }
 
   Future<void> rejectRequest(Map<String, dynamic> notification) async {
-    final requestId = int.tryParse(notification['request_id']?.toString() ?? '');
+    final requestId = int.tryParse(
+      (notification['friend_request_id'] ?? notification['request_id'] ?? '')
+          .toString(),
+    );
     final userId = currentUser?.userId;
     if (requestId == null || userId == null) {
       _showMessage('This service request is invalid.');
@@ -432,11 +450,27 @@ class _ProviderNotificationsState extends State<ProviderNotifications> {
     String? senderName = notification['sender_name']?.toString() ??
         notification['proposed_provider_name']?.toString() ??
         notification['sender_user_name']?.toString();
-    String? requestDate = notification['service_date']?.toString() ??
+    final requestDate = notification['service_date']?.toString() ??
         notification['proposal_date']?.toString();
+    final formattedDates =
+        notification['sharing_formatted_dates']?.toString().trim();
+    final timeStr = (notification['sharing_time'] ?? notification['time_window'])
+        ?.toString()
+        .trim();
+    final originalProviderName =
+        notification['sharing_original_provider_name']?.toString().trim();
+    final alternativeProviderName =
+        notification['sharing_alternative_provider_name']?.toString().trim();
+    final originalResidentName =
+        notification['sharing_original_resident_name']?.toString().trim();
+    final receivingResidentName =
+        notification['sharing_receiving_resident_name']?.toString().trim();
+    final residentName = notification['sharing_resident_name']?.toString().trim();
     String? quantity = notification['quantity']?.toString();
     String? deliveryDays = notification['delivery_days']?.toString();
-    String? deliveryAddress = notification['delivery_address']?.toString();
+    String? deliveryAddress =
+        (notification['sharing_delivery_address'] ?? notification['delivery_address'])
+            ?.toString();
     String? notes = notification['notes']?.toString() ??
         notification['extra_details']?.toString();
 
@@ -471,7 +505,23 @@ class _ProviderNotificationsState extends State<ProviderNotifications> {
     if (requestDate == null || requestDate.isEmpty) {
       final dMatch = RegExp(r'on\s+(\d{4}-\d{2}-\d{2})', caseSensitive: false).firstMatch(msg);
       if (dMatch != null) {
-        requestDate = dMatch.group(1)?.trim();
+        final extracted = dMatch.group(1)?.trim();
+        return {
+          'sender_name': senderName,
+          'original_provider_name': originalProviderName ?? senderName,
+          'alternative_provider_name': alternativeProviderName,
+          'resident_name': residentName,
+          'service_name': serviceName,
+          'request_date': extracted,
+          'formatted_dates': (formattedDates != null && formattedDates.isNotEmpty)
+              ? formattedDates
+              : _formatCalendarDateFallback(extracted),
+          'time': timeStr,
+          'quantity': quantity,
+          'delivery_days': deliveryDays,
+          'delivery_address': deliveryAddress,
+          'notes': notes,
+        };
       }
     }
 
@@ -497,9 +547,18 @@ class _ProviderNotificationsState extends State<ProviderNotifications> {
     }
 
     return {
-      'sender_name': senderName ?? 'Co-Service Provider',
-      'service_name': serviceName ?? 'Alternative Service',
+      'sender_name': senderName,
+      'original_provider_name': originalProviderName ?? senderName,
+      'alternative_provider_name': alternativeProviderName,
+      'original_resident_name': originalResidentName,
+      'receiving_resident_name': receivingResidentName,
+      'resident_name': residentName,
+      'service_name': serviceName,
       'request_date': requestDate,
+      'formatted_dates': (formattedDates != null && formattedDates.isNotEmpty)
+          ? formattedDates
+          : _formatCalendarDateFallback(requestDate),
+      'time': timeStr,
       'quantity': quantity,
       'delivery_days': deliveryDays,
       'delivery_address': deliveryAddress,
@@ -507,11 +566,25 @@ class _ProviderNotificationsState extends State<ProviderNotifications> {
     };
   }
 
+  String? _formatCalendarDateFallback(String? rawDate) {
+    if (rawDate == null || rawDate.trim().isEmpty) return null;
+    final clean = rawDate.trim();
+    final iso = clean.length >= 10 ? clean.substring(0, 10) : clean;
+    final dt = DateTime.tryParse(iso);
+    if (dt == null) return clean;
+    const months = [
+      'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+      'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+    ];
+    return '${dt.day} ${months[dt.month - 1]} ${dt.year}';
+  }
+
   Widget _buildDetailRow({
     required IconData icon,
     required String label,
     required String value,
     Color? iconColor,
+    bool highlightValue = false,
   }) {
     return Padding(
       padding: const EdgeInsets.only(bottom: 6.0),
@@ -521,7 +594,7 @@ class _ProviderNotificationsState extends State<ProviderNotifications> {
           Icon(icon, size: 16, color: iconColor ?? Colors.blue.shade700),
           const SizedBox(width: 8),
           SizedBox(
-            width: 105,
+            width: 120,
             child: Text(
               label,
               style: TextStyle(
@@ -534,10 +607,10 @@ class _ProviderNotificationsState extends State<ProviderNotifications> {
           Expanded(
             child: Text(
               value,
-              style: const TextStyle(
+              style: TextStyle(
                 fontSize: 13,
                 fontWeight: FontWeight.bold,
-                color: Colors.black87,
+                color: highlightValue ? Colors.blue.shade800 : Colors.black87,
               ),
             ),
           ),
@@ -755,6 +828,18 @@ class _ProviderNotificationsState extends State<ProviderNotifications> {
                   final isSharedService =
                       type == 'alternative_proposed' ||
                       rawType == 'AlternativeProposed';
+                  final isSharingResponse =
+                      notification['sharing_kind'] == 'provider_sharing' &&
+                      (notification['sharing_action'] == 'accepted' ||
+                          notification['sharing_action'] == 'rejected') ||
+                      type == 'alternative_accepted' ||
+                      type == 'alternative_rejected' ||
+                      rawType == 'AlternativeAccepted' ||
+                      rawType == 'AlternativeRejected';
+                  final isResidentSharedConfirmed =
+                      notification['sharing_kind'] == 'resident_sharing_confirmed' ||
+                      ((type == 'alternative_assigned' || rawType == 'AlternativeAssigned') &&
+                          title == 'Shared Delivery Confirmed');
                   final isTermination =
                       type == 'termination_requested' ||
                       type == 'termination_approved' ||
@@ -796,9 +881,10 @@ class _ProviderNotificationsState extends State<ProviderNotifications> {
                       : (serviceName.isNotEmpty
                           ? 'Update regarding $serviceName service.'
                           : 'You have a new service notification.');
-                  final altDetails = isSharedService
-                      ? _parseAlternativeRequestDetails(notification)
-                      : null;
+                  final altDetails =
+                      (isSharedService || isSharingResponse || isResidentSharedConfirmed)
+                          ? _parseAlternativeRequestDetails(notification)
+                          : null;
 
                   return Container(
                     margin: const EdgeInsets.only(bottom: 12),
@@ -977,69 +1063,307 @@ class _ProviderNotificationsState extends State<ProviderNotifications> {
                                           action,
                                         ),
                                       ),
-                                    ] else if (isSharedService && altDetails != null) ...[
-                                      Text(
-                                        '${altDetails['sender_name'] ?? 'Co-Service Provider'} shared an alternative delivery request with you.',
-                                        style: const TextStyle(
-                                          fontSize: 14,
-                                          fontWeight: FontWeight.w600,
-                                          color: Colors.black87,
-                                        ),
+                                    ] else if (isResidentSharedConfirmed && altDetails != null) ...[
+                                      Builder(
+                                        builder: (context) {
+                                          final origRes =
+                                              (altDetails['original_resident_name'] ?? '').trim();
+                                          final recRes =
+                                              (altDetails['receiving_resident_name'] ?? '').trim();
+                                          final svcName =
+                                              (altDetails['service_name'] ?? '').trim();
+                                          final formattedDates =
+                                              (altDetails['formatted_dates'] ?? '').trim();
+                                          final timeVal = (altDetails['time'] ?? '').trim();
+                                          final qtyVal = (altDetails['quantity'] ?? '').trim();
+                                          final addrVal =
+                                              (altDetails['delivery_address'] ?? '').trim();
+                                          final notesVal = (altDetails['notes'] ?? '').trim();
+                                          final summaryMsg = message.isNotEmpty
+                                              ? message
+                                              : '${origRes.isNotEmpty ? origRes : 'Resident'} has shared their ${svcName.isNotEmpty ? svcName : 'service'} delivery with ${recRes.isNotEmpty ? recRes : 'a friend'} for ${formattedDates.isNotEmpty ? formattedDates : 'the selected date(s)'}.';
+                                          return Column(
+                                            crossAxisAlignment: CrossAxisAlignment.start,
+                                            children: [
+                                              Text(
+                                                summaryMsg,
+                                                style: const TextStyle(
+                                                  fontSize: 14,
+                                                  fontWeight: FontWeight.w600,
+                                                  color: Colors.black87,
+                                                ),
+                                              ),
+                                              const SizedBox(height: 10),
+                                              Container(
+                                                padding: const EdgeInsets.symmetric(
+                                                  horizontal: 12,
+                                                  vertical: 10,
+                                                ),
+                                                decoration: BoxDecoration(
+                                                  color: Colors.white,
+                                                  borderRadius: BorderRadius.circular(10),
+                                                  border: Border.all(color: Colors.grey.shade200),
+                                                ),
+                                                child: Column(
+                                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                                  children: [
+                                                    if (origRes.isNotEmpty)
+                                                      _buildDetailRow(
+                                                        icon: Icons.person_outline,
+                                                        label: 'Original Resident:',
+                                                        value: origRes,
+                                                        iconColor: Colors.blue.shade700,
+                                                      ),
+                                                    if (recRes.isNotEmpty)
+                                                      _buildDetailRow(
+                                                        icon: Icons.how_to_reg_outlined,
+                                                        label: 'Deliver To:',
+                                                        value: recRes,
+                                                        iconColor: Colors.teal.shade700,
+                                                      ),
+                                                    if (svcName.isNotEmpty)
+                                                      _buildDetailRow(
+                                                        icon: Icons.inventory_2_outlined,
+                                                        label: 'Service:',
+                                                        value: svcName,
+                                                        iconColor: Colors.blue.shade700,
+                                                      ),
+                                                    if (formattedDates.isNotEmpty)
+                                                      _buildDetailRow(
+                                                        icon: Icons.event_outlined,
+                                                        label: 'Shared Date(s):',
+                                                        value: formattedDates,
+                                                        iconColor: Colors.blue.shade700,
+                                                        highlightValue: true,
+                                                      ),
+                                                    if (addrVal.isNotEmpty)
+                                                      _buildDetailRow(
+                                                        icon: Icons.location_on_outlined,
+                                                        label: 'Delivery Location:',
+                                                        value: addrVal,
+                                                        iconColor: Colors.red.shade700,
+                                                      ),
+                                                    if (timeVal.isNotEmpty)
+                                                      _buildDetailRow(
+                                                        icon: Icons.schedule_outlined,
+                                                        label: 'Shift / Time:',
+                                                        value: timeVal,
+                                                        iconColor: Colors.teal.shade700,
+                                                      ),
+                                                    if (qtyVal.isNotEmpty)
+                                                      _buildDetailRow(
+                                                        icon: Icons.format_list_numbered,
+                                                        label: 'Quantity:',
+                                                        value: qtyVal,
+                                                        iconColor: Colors.orange.shade700,
+                                                      ),
+                                                    if (notesVal.isNotEmpty)
+                                                      _buildDetailRow(
+                                                        icon: Icons.notes_outlined,
+                                                        label: 'Note:',
+                                                        value: notesVal,
+                                                        iconColor: Colors.teal.shade700,
+                                                      ),
+                                                  ],
+                                                ),
+                                              ),
+                                              const SizedBox(height: 8),
+                                              Align(
+                                                alignment: Alignment.centerRight,
+                                                child: OutlinedButton.icon(
+                                                  onPressed: () {
+                                                    markRead(notification);
+                                                    Navigator.push(
+                                                      context,
+                                                      MaterialPageRoute(
+                                                        builder: (_) => ProviderVisits(
+                                                          serviceType: svcName.isNotEmpty
+                                                              ? svcName
+                                                              : 'Service',
+                                                        ),
+                                                      ),
+                                                    );
+                                                  },
+                                                  icon: const Icon(Icons.visibility_outlined, size: 16),
+                                                  label: const Text('View Delivery Details'),
+                                                  style: OutlinedButton.styleFrom(
+                                                    foregroundColor: Colors.blue.shade700,
+                                                    side: BorderSide(color: Colors.blue.shade200),
+                                                    padding: const EdgeInsets.symmetric(
+                                                      horizontal: 12,
+                                                      vertical: 6,
+                                                    ),
+                                                  ),
+                                                ),
+                                              ),
+                                            ],
+                                          );
+                                        },
                                       ),
-                                      const SizedBox(height: 10),
-                                      Container(
-                                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                                        decoration: BoxDecoration(
-                                          color: Colors.white,
-                                          borderRadius: BorderRadius.circular(10),
-                                          border: Border.all(color: Colors.grey.shade200),
-                                        ),
-                                        child: Column(
-                                          crossAxisAlignment: CrossAxisAlignment.start,
-                                          children: [
-                                            _buildDetailRow(
-                                              icon: Icons.inventory_2_outlined,
-                                              label: 'Service:',
-                                              value: altDetails['service_name'] ?? 'Alternative Service',
-                                              iconColor: Colors.blue.shade700,
-                                            ),
-                                            if ((altDetails['request_date'] ?? '').isNotEmpty)
-                                              _buildDetailRow(
-                                                icon: Icons.event_outlined,
-                                                label: 'Request Date:',
-                                                value: altDetails['request_date']!,
-                                                iconColor: Colors.blue.shade700,
+                                    ] else if ((isSharedService || isSharingResponse) && altDetails != null) ...[
+                                      Builder(
+                                        builder: (context) {
+                                          final origProv =
+                                              (altDetails['original_provider_name'] ?? '').trim();
+                                          final altProv =
+                                              (altDetails['alternative_provider_name'] ?? '')
+                                                  .trim();
+                                          final resName =
+                                              (altDetails['resident_name'] ?? '').trim();
+                                          final svcName =
+                                              (altDetails['service_name'] ?? '').trim();
+                                          final formattedDates =
+                                              (altDetails['formatted_dates'] ?? '').trim();
+                                          final timeVal = (altDetails['time'] ?? '').trim();
+                                          final addrVal =
+                                              (altDetails['delivery_address'] ?? '').trim();
+                                          final notesVal = (altDetails['notes'] ?? '').trim();
+                                          final isAcceptedResp =
+                                              notification['sharing_action'] == 'accepted' ||
+                                              type == 'alternative_accepted' ||
+                                              rawType == 'AlternativeAccepted';
+                                          final isRejectedResp =
+                                              notification['sharing_action'] == 'rejected' ||
+                                              type == 'alternative_rejected' ||
+                                              rawType == 'AlternativeRejected';
+
+                                          final String summaryMsg;
+                                          if (isSharedService) {
+                                            if (notification['sharing_kind'] ==
+                                                    'provider_sharing' &&
+                                                message.isNotEmpty) {
+                                              summaryMsg = message;
+                                            } else {
+                                              final origLabel = origProv.isNotEmpty
+                                                  ? origProv
+                                                  : 'Another provider';
+                                              final svcLabel = svcName.isNotEmpty
+                                                  ? svcName
+                                                  : 'this service';
+                                              summaryMsg = resName.isNotEmpty
+                                                  ? '$origLabel has asked you to provide $svcLabel for $resName on the selected date(s).'
+                                                  : '$origLabel has asked you to provide $svcLabel on the selected date(s).';
+                                            }
+                                          } else {
+                                            if (message.isNotEmpty &&
+                                                !message.contains('receiving your delivery')) {
+                                              summaryMsg = message;
+                                            } else {
+                                              final altLabel = altProv.isNotEmpty
+                                                  ? altProv
+                                                  : 'The alternative provider';
+                                              final svcLabel = svcName.isNotEmpty
+                                                  ? svcName
+                                                  : 'this service';
+                                              if (isAcceptedResp) {
+                                                summaryMsg = resName.isNotEmpty
+                                                    ? '$altLabel has accepted your request and will provide $svcLabel for $resName on the selected date(s).'
+                                                    : '$altLabel has accepted your request and will provide $svcLabel on the selected date(s).';
+                                              } else {
+                                                summaryMsg =
+                                                    '$altLabel has declined your request to provide $svcLabel on the selected date(s).';
+                                              }
+                                            }
+                                          }
+
+                                          return Column(
+                                            crossAxisAlignment: CrossAxisAlignment.start,
+                                            children: [
+                                              Text(
+                                                summaryMsg,
+                                                style: const TextStyle(
+                                                  fontSize: 14,
+                                                  fontWeight: FontWeight.w600,
+                                                  color: Colors.black87,
+                                                ),
                                               ),
-                                            if ((altDetails['quantity'] ?? '').isNotEmpty)
-                                              _buildDetailRow(
-                                                icon: Icons.format_list_numbered,
-                                                label: 'Quantity:',
-                                                value: altDetails['quantity']!,
-                                                iconColor: Colors.orange.shade700,
-                                              ),
-                                            if ((altDetails['delivery_days'] ?? '').isNotEmpty)
-                                              _buildDetailRow(
-                                                icon: Icons.calendar_view_week_outlined,
-                                                label: 'Delivery Days:',
-                                                value: altDetails['delivery_days']!,
-                                                iconColor: Colors.purple.shade700,
-                                              ),
-                                            if ((altDetails['delivery_address'] ?? '').isNotEmpty)
-                                              _buildDetailRow(
-                                                icon: Icons.location_on_outlined,
-                                                label: 'Delivery Address:',
-                                                value: altDetails['delivery_address']!,
-                                                iconColor: Colors.red.shade700,
-                                              ),
-                                            if ((altDetails['notes'] ?? '').isNotEmpty)
-                                              _buildDetailRow(
-                                                icon: Icons.notes_outlined,
-                                                label: "Sender's Notes:",
-                                                value: altDetails['notes']!,
-                                                iconColor: Colors.teal.shade700,
-                                              ),
-                                          ],
-                                        ),
+                                              if (origProv.isNotEmpty ||
+                                                  altProv.isNotEmpty ||
+                                                  resName.isNotEmpty ||
+                                                  svcName.isNotEmpty ||
+                                                  formattedDates.isNotEmpty ||
+                                                  timeVal.isNotEmpty ||
+                                                  addrVal.isNotEmpty ||
+                                                  notesVal.isNotEmpty) ...[
+                                                const SizedBox(height: 10),
+                                                Container(
+                                                  padding: const EdgeInsets.symmetric(
+                                                    horizontal: 12,
+                                                    vertical: 10,
+                                                  ),
+                                                  decoration: BoxDecoration(
+                                                    color: Colors.white,
+                                                    borderRadius: BorderRadius.circular(10),
+                                                    border:
+                                                        Border.all(color: Colors.grey.shade200),
+                                                  ),
+                                                  child: Column(
+                                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                                    children: [
+                                                      if (isSharedService && origProv.isNotEmpty)
+                                                        _buildDetailRow(
+                                                          icon: Icons.person_outline,
+                                                          label: 'Original Provider:',
+                                                          value: origProv,
+                                                          iconColor: Colors.blue.shade700,
+                                                        ),
+                                                      if (!isSharedService && altProv.isNotEmpty)
+                                                        _buildDetailRow(
+                                                          icon: Icons.person_outline,
+                                                          label: 'Alternative Provider:',
+                                                          value: altProv,
+                                                          iconColor: Colors.blue.shade700,
+                                                        ),
+                                                      if (!isRejectedResp && resName.isNotEmpty)
+                                                        _buildDetailRow(
+                                                          icon: Icons.home_outlined,
+                                                          label: 'Resident:',
+                                                          value: resName,
+                                                          iconColor: Colors.indigo.shade700,
+                                                        ),
+                                                      if (svcName.isNotEmpty)
+                                                        _buildDetailRow(
+                                                          icon: Icons.inventory_2_outlined,
+                                                          label: 'Service:',
+                                                          value: svcName,
+                                                          iconColor: Colors.blue.shade700,
+                                                        ),
+                                                      if (formattedDates.isNotEmpty)
+                                                        _buildDetailRow(
+                                                          icon: Icons.event_outlined,
+                                                          label: 'Shared Date(s):',
+                                                          value: formattedDates,
+                                                          iconColor: Colors.blue.shade700,
+                                                          highlightValue: true,
+                                                        ),
+                                                      if (!isRejectedResp && timeVal.isNotEmpty)
+                                                        _buildDetailRow(
+                                                          icon: Icons.schedule_outlined,
+                                                          label: 'Time:',
+                                                          value: timeVal,
+                                                          iconColor: Colors.teal.shade700,
+                                                        ),
+                                                      if (!isRejectedResp && addrVal.isNotEmpty)
+                                                        _buildDetailRow(
+                                                          icon: Icons.location_on_outlined,
+                                                          label: 'Delivery Location:',
+                                                          value: addrVal,
+                                                          iconColor: Colors.red.shade700,
+                                                        ),
+                                                      if (isSharedService && notesVal.isNotEmpty)
+                                                        _buildDetailRow(
+                                                          icon: Icons.notes_outlined,
+                                                          label: 'Notes:',
+                                                          value: notesVal,
+                                                          iconColor: Colors.teal.shade700,
+                                                        ),
+                                                    ],
+                                                  ),
+                                                ),
+                                              ],
+                                            ],
+                                          );
+                                        },
                                       ),
                                     ] else ...[
                                       Text(
@@ -1093,6 +1417,75 @@ class _ProviderNotificationsState extends State<ProviderNotifications> {
                                           ],
                                         ),
                                       ],
+                                      Builder(
+                                        builder: (context) {
+                                          final timeWindow = (notification['time_window'] ?? '').toString().trim();
+                                          final availStart = (notification['availability_start_time'] ?? notification['from_time'] ?? '').toString().trim();
+                                          final availEnd = (notification['availability_end_time'] ?? notification['to_time'] ?? '').toString().trim();
+                                          final resolvedTime = timeWindow.isNotEmpty
+                                              ? timeWindow
+                                              : ((availStart.isNotEmpty && availEnd.isNotEmpty)
+                                                  ? '$availStart - $availEnd'
+                                                  : availStart);
+                                          final qtyRaw = (notification['quantity'] ?? '').toString().trim();
+                                          final unitRaw = (notification['unit'] ?? '').toString().trim();
+                                          final resolvedQty = qtyRaw.isNotEmpty
+                                              ? (unitRaw.isNotEmpty ? '$qtyRaw $unitRaw' : qtyRaw)
+                                              : '';
+                                          final daysRaw = (notification['delivery_days'] ?? '').toString().trim();
+                                          final shiftRaw = (notification['shift'] ?? '').toString().trim();
+                                          final addrRaw = (notification['delivery_address'] ?? '').toString().trim();
+                                          if (resolvedTime.isEmpty &&
+                                              resolvedQty.isEmpty &&
+                                              daysRaw.isEmpty &&
+                                              shiftRaw.isEmpty &&
+                                              addrRaw.isEmpty) {
+                                            return const SizedBox.shrink();
+                                          }
+                                          return Container(
+                                            margin: const EdgeInsets.only(top: 8),
+                                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                                            decoration: BoxDecoration(
+                                              color: Colors.blue.shade50.withValues(alpha: 0.45),
+                                              borderRadius: BorderRadius.circular(8),
+                                              border: Border.all(color: Colors.blue.shade100),
+                                            ),
+                                            child: Column(
+                                              crossAxisAlignment: CrossAxisAlignment.start,
+                                              children: [
+                                                if (resolvedTime.isNotEmpty)
+                                                  _buildDetailRow(
+                                                    icon: Icons.schedule,
+                                                    label: 'Available Time:',
+                                                    value: shiftRaw.isNotEmpty ? '$resolvedTime ($shiftRaw)' : resolvedTime,
+                                                    iconColor: Colors.blue.shade700,
+                                                  ),
+                                                if (resolvedQty.isNotEmpty)
+                                                  _buildDetailRow(
+                                                    icon: Icons.format_list_numbered,
+                                                    label: 'Quantity:',
+                                                    value: resolvedQty,
+                                                    iconColor: Colors.blue.shade700,
+                                                  ),
+                                                if (daysRaw.isNotEmpty)
+                                                  _buildDetailRow(
+                                                    icon: Icons.calendar_today_outlined,
+                                                    label: 'Days:',
+                                                    value: daysRaw,
+                                                    iconColor: Colors.blue.shade700,
+                                                  ),
+                                                if (addrRaw.isNotEmpty)
+                                                  _buildDetailRow(
+                                                    icon: Icons.location_on_outlined,
+                                                    label: 'Location:',
+                                                    value: addrRaw,
+                                                    iconColor: Colors.blue.shade700,
+                                                  ),
+                                              ],
+                                            ),
+                                          );
+                                        },
+                                      ),
                                     ],
                                     if (isExtraRequest && extraDateEntries.isNotEmpty) ...[
                                       const SizedBox(height: 8),
@@ -1282,77 +1675,166 @@ class _ProviderNotificationsState extends State<ProviderNotifications> {
                                     ),
                                     if (isSharedService) ...[
                                       const SizedBox(height: 10),
-                                      Row(
-                                        children: [
-                                          Expanded(
-                                            child: OutlinedButton(
-                                              onPressed: processingRequestId == null
-                                                  ? () => respondToSharedService(notification, 'reject')
-                                                  : null,
-                                              style: OutlinedButton.styleFrom(
-                                                foregroundColor: Colors.red,
+                                      Builder(
+                                        builder: (context) {
+                                          final arrStatus =
+                                              (notification['arrangement_status'] ?? '')
+                                                  .toString()
+                                                  .trim();
+                                          final isResolved = arrStatus.isNotEmpty &&
+                                              arrStatus.toLowerCase() != 'pending';
+                                          if (isResolved) {
+                                            final isAcc =
+                                                arrStatus.toLowerCase() == 'accepted';
+                                            final statusText = isAcc ? 'Accepted' : 'Declined';
+                                            return Container(
+                                              padding: const EdgeInsets.symmetric(
+                                                horizontal: 12,
+                                                vertical: 8,
                                               ),
-                                              child: Text(
-                                                processingRequestId == (int.tryParse(notification['request_id']?.toString() ?? '') ?? int.tryParse(notification['related_notification_id']?.toString() ?? ''))
-                                                    ? 'Processing...'
-                                                    : 'Decline',
+                                              decoration: BoxDecoration(
+                                                color: isAcc
+                                                    ? Colors.green.shade50
+                                                    : Colors.red.shade50,
+                                                borderRadius: BorderRadius.circular(8),
+                                                border: Border.all(
+                                                  color: isAcc
+                                                      ? Colors.green.shade200
+                                                      : Colors.red.shade200,
+                                                ),
                                               ),
-                                            ),
-                                          ),
-                                          const SizedBox(width: 10),
-                                          Expanded(
-                                            child: ElevatedButton(
-                                              onPressed: processingRequestId == null
-                                                  ? () => respondToSharedService(notification, 'accept')
-                                                  : null,
-                                              style: ElevatedButton.styleFrom(backgroundColor: Colors.blue),
-                                              child: Text(
-                                                processingRequestId == (int.tryParse(notification['request_id']?.toString() ?? '') ?? int.tryParse(notification['related_notification_id']?.toString() ?? ''))
-                                                    ? 'Processing...'
-                                                    : 'Accept Service',
-                                                style: const TextStyle(color: Colors.white),
+                                              child: Row(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  Icon(
+                                                    isAcc
+                                                        ? Icons.check_circle_outline
+                                                        : Icons.cancel_outlined,
+                                                    size: 16,
+                                                    color: isAcc
+                                                        ? Colors.green.shade700
+                                                        : Colors.red.shade700,
+                                                  ),
+                                                  const SizedBox(width: 6),
+                                                  Text(
+                                                    'Status: $statusText',
+                                                    style: TextStyle(
+                                                      fontSize: 12.5,
+                                                      fontWeight: FontWeight.bold,
+                                                      color: isAcc
+                                                          ? Colors.green.shade800
+                                                          : Colors.red.shade800,
+                                                    ),
+                                                  ),
+                                                ],
                                               ),
-                                            ),
-                                          ),
-                                        ],
+                                            );
+                                          }
+                                          return Row(
+                                            children: [
+                                              Expanded(
+                                                child: OutlinedButton(
+                                                  onPressed: processingRequestId == null
+                                                      ? () => respondToSharedService(
+                                                          notification, 'reject')
+                                                      : null,
+                                                  style: OutlinedButton.styleFrom(
+                                                    foregroundColor: Colors.red,
+                                                  ),
+                                                  child: Text(
+                                                    processingRequestId ==
+                                                            (int.tryParse(notification['request_id']?.toString() ?? '') ??
+                                                                int.tryParse(notification['related_notification_id']?.toString() ?? ''))
+                                                        ? 'Processing...'
+                                                        : 'Decline',
+                                                  ),
+                                                ),
+                                              ),
+                                              const SizedBox(width: 10),
+                                              Expanded(
+                                                child: ElevatedButton(
+                                                  onPressed: processingRequestId == null
+                                                      ? () => respondToSharedService(
+                                                          notification, 'accept')
+                                                      : null,
+                                                  style: ElevatedButton.styleFrom(
+                                                      backgroundColor: Colors.blue),
+                                                  child: Text(
+                                                    processingRequestId ==
+                                                            (int.tryParse(notification['request_id']?.toString() ?? '') ??
+                                                                int.tryParse(notification['related_notification_id']?.toString() ?? ''))
+                                                        ? 'Processing...'
+                                                        : 'Accept Service',
+                                                    style: const TextStyle(color: Colors.white),
+                                                  ),
+                                                ),
+                                              ),
+                                            ],
+                                          );
+                                        },
                                       ),
                                     ],
                                     if (isFriendRequest) ...[
                                       const SizedBox(height: 10),
-                                      Row(
-                                        children: [
-                                          Expanded(
-                                            child: OutlinedButton(
-                                              onPressed: processingRequestId == null
-                                                  ? () => respondToFriendRequest(notification, 'reject')
-                                                  : null,
-                                              style: OutlinedButton.styleFrom(
-                                                foregroundColor: Colors.red,
-                                              ),
-                                              child: Text(
-                                                processingRequestId == int.tryParse(notification['request_id']?.toString() ?? '')
-                                                    ? 'Processing...'
-                                                    : 'Reject',
-                                              ),
-                                            ),
-                                          ),
-                                          const SizedBox(width: 10),
-                                          Expanded(
-                                            child: ElevatedButton(
-                                              onPressed: processingRequestId == null
-                                                  ? () => respondToFriendRequest(notification, 'accept')
-                                                  : null,
-                                              style: ElevatedButton.styleFrom(backgroundColor: Colors.blue),
-                                              child: Text(
-                                                processingRequestId == int.tryParse(notification['request_id']?.toString() ?? '')
-                                                    ? 'Processing...'
-                                                    : 'Accept Friend',
-                                                style: const TextStyle(color: Colors.white),
+                                      if ((notification['friend_request_status'] ?? 'Pending')
+                                              .toString()
+                                              .toLowerCase() ==
+                                          'pending')
+                                        Row(
+                                          children: [
+                                            Expanded(
+                                              child: OutlinedButton(
+                                                onPressed: processingRequestId == null
+                                                    ? () => respondToFriendRequest(notification, 'reject')
+                                                    : null,
+                                                style: OutlinedButton.styleFrom(
+                                                  foregroundColor: Colors.red,
+                                                ),
+                                                child: Text(
+                                                  processingRequestId == int.tryParse(notification['request_id']?.toString() ?? '')
+                                                      ? 'Processing...'
+                                                      : 'Reject',
+                                                ),
                                               ),
                                             ),
+                                            const SizedBox(width: 10),
+                                            Expanded(
+                                              child: ElevatedButton(
+                                                onPressed: processingRequestId == null
+                                                    ? () => respondToFriendRequest(notification, 'accept')
+                                                    : null,
+                                                style: ElevatedButton.styleFrom(backgroundColor: Colors.blue),
+                                                child: Text(
+                                                  processingRequestId == int.tryParse(notification['request_id']?.toString() ?? '')
+                                                      ? 'Processing...'
+                                                      : 'Accept Friend',
+                                                  style: const TextStyle(color: Colors.white),
+                                                ),
+                                              ),
+                                            ),
+                                          ],
+                                        )
+                                      else
+                                        Container(
+                                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                          decoration: BoxDecoration(
+                                            color: (notification['friend_request_status'].toString().toLowerCase() == 'accepted'
+                                                    ? Colors.green
+                                                    : Colors.red)
+                                                .withValues(alpha: 0.1),
+                                            borderRadius: BorderRadius.circular(8),
                                           ),
-                                        ],
-                                      ),
+                                          child: Text(
+                                            'Friend request ${notification['friend_request_status']}',
+                                            style: TextStyle(
+                                              fontSize: 12,
+                                              fontWeight: FontWeight.w600,
+                                              color: notification['friend_request_status'].toString().toLowerCase() == 'accepted'
+                                                  ? Colors.green.shade700
+                                                  : Colors.red.shade700,
+                                            ),
+                                          ),
+                                        ),
                                     ],
                                     if (isPendingRequest && !(isExtraRequest && extraDateEntries.isNotEmpty)) ...[
                                       const SizedBox(height: 10),

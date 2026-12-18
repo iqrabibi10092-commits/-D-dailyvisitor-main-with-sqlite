@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../services/api_service.dart';
+import '../../services/app_clock_service.dart';
 import '../../services/global.dart';
 import '../../services/service_schedule_helper.dart';
 import '../../widgets/attendance_status_badge.dart';
@@ -48,6 +49,9 @@ class _ResidentServiceDetailsState extends State<ResidentServiceDetails> {
   List<Map<String, dynamic>> extraRequestsList = [];
   bool isLoadingExtra = false;
   bool isSubmittingTermination = false;
+  bool isTogglingTodayHold = false;
+  bool isUpdatingSkipDates = false;
+  bool _isTodayVisitStopped = false;
   List<Map<String, dynamic>> _serviceAttendances = [];
   final Set<String> _confirmingAttendanceKeys = <String>{};
 
@@ -341,6 +345,275 @@ class _ResidentServiceDetailsState extends State<ResidentServiceDetails> {
       );
     } finally {
       if (mounted) setState(() => isSubmittingTermination = false);
+    }
+  }
+
+  Future<void> _openSkipDatesDialog(int requestId) async {
+    final residentId = currentUser?.userId;
+    if (residentId == null) {
+      _showMessage('User session not found.');
+      return;
+    }
+
+    final now = AppClockService.instance.now;
+    final today = DateTime(now.year, now.month, now.day);
+    final selectedDates = <String>{};
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final sorted = selectedDates.toList()..sort();
+          return AlertDialog(
+            title: const Text('Skip Specific Delivery Dates'),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Select one or more calendar dates to skip. Your regular subscription remains active and will not skip future weeks automatically.',
+                    style: TextStyle(fontSize: 13),
+                  ),
+                  const SizedBox(height: 12),
+                  OutlinedButton.icon(
+                    onPressed: () async {
+                      final picked = await showDatePicker(
+                        context: ctx,
+                        initialDate: today,
+                        firstDate: today,
+                        lastDate: today.add(const Duration(days: 365)),
+                      );
+                      if (picked != null) {
+                        final iso =
+                            '${picked.year.toString().padLeft(4, '0')}-${picked.month.toString().padLeft(2, '0')}-${picked.day.toString().padLeft(2, '0')}';
+                        setDialogState(() {
+                          selectedDates.add(iso);
+                        });
+                      }
+                    },
+                    icon: const Icon(Icons.add_circle_outline, size: 18),
+                    label: const Text('Add Calendar Date'),
+                  ),
+                  if (sorted.isNotEmpty) ...[
+                    const SizedBox(height: 10),
+                    const Text(
+                      'Selected dates to skip:',
+                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: sorted
+                          .map(
+                            (d) => Chip(
+                              label: Text(d, style: const TextStyle(fontSize: 12)),
+                              deleteIcon: const Icon(Icons.close, size: 15),
+                              onDeleted: () {
+                                setDialogState(() => selectedDates.remove(d));
+                              },
+                            ),
+                          )
+                          .toList(),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('Cancel'),
+              ),
+              ElevatedButton(
+                onPressed: sorted.isEmpty ? null : () => Navigator.pop(ctx, true),
+                style: ElevatedButton.styleFrom(backgroundColor: Colors.orange.shade700),
+                child: const Text('Confirm Skip', style: TextStyle(color: Colors.white)),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+
+    if (confirmed != true || selectedDates.isEmpty) return;
+
+    setState(() => isUpdatingSkipDates = true);
+    try {
+      final poster = widget.apiPost ?? ApiService.post;
+      final res = await poster(
+        '/api/resident/requests/$requestId/skip-dates',
+        body: {
+          'resident_id': residentId,
+          'dates': selectedDates.toList()..sort(),
+        },
+        headers: {'x-user-id': residentId.toString()},
+      );
+      if (!mounted) return;
+      if (res is Map && res['success'] == true) {
+        final updatedCancelled = res['cancelled_dates'];
+        if (updatedCancelled is List && activeService != null) {
+          activeService!['cancelled_dates'] = List<dynamic>.from(updatedCancelled);
+        }
+        _showMessage('Selected delivery date(s) skipped. Provider has been notified.');
+        await _refreshParentService();
+      } else {
+        _showMessage((res is Map ? res['message'] : null)?.toString() ?? 'Could not skip dates.');
+      }
+    } catch (e) {
+      _showMessage(e.toString().replaceFirst('Exception: ', ''));
+    } finally {
+      if (mounted) setState(() => isUpdatingSkipDates = false);
+    }
+  }
+
+  Future<void> _openResumeSkippedDatesDialog(
+    int requestId,
+    List<String> skippedDates,
+  ) async {
+    final residentId = currentUser?.userId;
+    if (residentId == null) {
+      _showMessage('User session not found.');
+      return;
+    }
+
+    final toResume = <String>{};
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          return AlertDialog(
+            title: const Text('Resume Skipped Dates'),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Select the skipped date(s) you want to resume. Unselected dates will stay skipped.',
+                    style: TextStyle(fontSize: 13),
+                  ),
+                  const SizedBox(height: 8),
+                  ...skippedDates.map(
+                    (d) => CheckboxListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(d),
+                      value: toResume.contains(d),
+                      onChanged: (checked) {
+                        setDialogState(() {
+                          if (checked == true) {
+                            toResume.add(d);
+                          } else {
+                            toResume.remove(d);
+                          }
+                        });
+                      },
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('Cancel'),
+              ),
+              ElevatedButton(
+                onPressed: toResume.isEmpty ? null : () => Navigator.pop(ctx, true),
+                style: ElevatedButton.styleFrom(backgroundColor: Colors.blue.shade700),
+                child: const Text('Resume Selected', style: TextStyle(color: Colors.white)),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+
+    if (confirmed != true || toResume.isEmpty) return;
+
+    setState(() => isUpdatingSkipDates = true);
+    try {
+      final poster = widget.apiPost ?? ApiService.post;
+      final res = await poster(
+        '/api/resident/requests/$requestId/resume-dates',
+        body: {
+          'resident_id': residentId,
+          'dates': toResume.toList()..sort(),
+        },
+        headers: {'x-user-id': residentId.toString()},
+      );
+      if (!mounted) return;
+      if (res is Map && res['success'] == true) {
+        final updatedCancelled = res['cancelled_dates'];
+        if (updatedCancelled is List && activeService != null) {
+          activeService!['cancelled_dates'] = List<dynamic>.from(updatedCancelled);
+        }
+        _showMessage('Selected delivery date(s) resumed. Provider has been notified.');
+        await _refreshParentService();
+      } else {
+        _showMessage((res is Map ? res['message'] : null)?.toString() ?? 'Could not resume dates.');
+      }
+    } catch (e) {
+      _showMessage(e.toString().replaceFirst('Exception: ', ''));
+    } finally {
+      if (mounted) setState(() => isUpdatingSkipDates = false);
+    }
+  }
+
+  Future<void> _toggleTodayVisitHold(int requestId) async {
+    final residentId = currentUser?.userId;
+    if (residentId == null) {
+      _showMessage('User session not found.');
+      return;
+    }
+    final now = AppClockService.instance.now;
+    final todayStr =
+        '${now.year.toString().padLeft(4, '0')}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
+
+    String? reason;
+    if (!_isTodayVisitStopped) {
+      reason = await TextInputDialog.show(
+        context: context,
+        title: "Hold / Stop Today's Delivery",
+        description:
+            'Let your provider know why you are away for a few hours so they can serve other customers meanwhile.',
+        hintText: 'e.g., Out for 2 hours, back by 10 AM',
+        confirmText: 'Stop Delivery',
+        confirmColor: Colors.orange,
+        maxLines: 3,
+      );
+      if (reason == null || reason.trim().isEmpty) return;
+    }
+
+    setState(() => isTogglingTodayHold = true);
+    try {
+      final poster = widget.apiPost ?? ApiService.post;
+      final nextStatus = _isTodayVisitStopped ? 'Pending' : 'Stopped';
+      await poster(
+        '/api/visits/requests/$requestId/dates/$todayStr/status',
+        body: {
+          'resident_user_id': residentId,
+          'initiated_by': 'RESIDENT',
+          'status': nextStatus,
+          if (reason != null) 'reason': reason.trim(),
+        },
+      );
+      if (!mounted) return;
+      setState(() {
+        _isTodayVisitStopped = !_isTodayVisitStopped;
+      });
+      _showMessage(
+        _isTodayVisitStopped
+            ? "Today's delivery held. Provider has been notified."
+            : "Today's delivery resumed. Provider has been notified.",
+      );
+      await _refreshParentService();
+    } catch (e) {
+      _showMessage('Could not update visit hold: $e');
+    } finally {
+      if (mounted) setState(() => isTogglingTodayHold = false);
     }
   }
 
@@ -1003,7 +1276,10 @@ class _ResidentServiceDetailsState extends State<ResidentServiceDetails> {
     final extraStatus =
         ServiceScheduleHelper.normalizeStatus(extra['status'] ?? 'Pending');
     final extraDetails = (extra['extra_details'] ?? '').toString().trim();
-    final rawDates = extra['selected_dates'];
+    final rawDates = (extra['all_selected_dates'] is List &&
+            (extra['all_selected_dates'] as List).isNotEmpty)
+        ? extra['all_selected_dates']
+        : extra['selected_dates'];
     final cancelledDates = (extra['cancelled_dates'] as List? ?? [])
         .map((e) => e.toString())
         .toSet();
@@ -1436,6 +1712,120 @@ class _ResidentServiceDetailsState extends State<ResidentServiceDetails> {
               ),
             ],
             if (normalizedStatus == 'Active') ...[
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton.icon(
+                  onPressed: isTogglingTodayHold
+                      ? null
+                      : () => _toggleTodayVisitHold(requestId),
+                  icon: isTogglingTodayHold
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : Icon(
+                          _isTodayVisitStopped
+                              ? Icons.play_arrow_rounded
+                              : Icons.pause_circle_outline,
+                          size: 18,
+                        ),
+                  label: Text(
+                    isTogglingTodayHold
+                        ? 'Updating...'
+                        : (_isTodayVisitStopped
+                            ? "Resume Today's Visit"
+                            : "Hold / Stop Today's Visit"),
+                    style: const TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: _isTodayVisitStopped
+                        ? Colors.blue.shade700
+                        : Colors.orange.shade800,
+                    side: BorderSide(
+                      color: _isTodayVisitStopped
+                          ? Colors.blue.shade300
+                          : Colors.orange.shade300,
+                    ),
+                    padding: const EdgeInsets.symmetric(vertical: 12),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 10),
+              if ((activeService?['request_kind'] ?? '')
+                          .toString()
+                          .toLowerCase() !=
+                      'extra' &&
+                  (activeService?['repeat_type'] ?? 'Weekly')
+                          .toString()
+                          .toLowerCase() !=
+                      'one-time') ...[
+                Builder(
+                  builder: (context) {
+                    final skippedDates = (activeService?['cancelled_dates'] is List)
+                        ? (activeService!['cancelled_dates'] as List)
+                            .map((d) => d.toString().trim())
+                            .where((d) => d.isNotEmpty)
+                            .toSet()
+                            .toList()
+                        : <String>[];
+                    skippedDates.sort();
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        OutlinedButton.icon(
+                          key: const Key('resident_skip_dates_button'),
+                          onPressed: isUpdatingSkipDates
+                              ? null
+                              : () => _openSkipDatesDialog(requestId),
+                          icon: const Icon(Icons.event_busy_outlined, size: 18),
+                          label: const Text(
+                            'Skip Specific Dates',
+                            style: TextStyle(fontWeight: FontWeight.bold),
+                          ),
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: Colors.orange.shade800,
+                            side: BorderSide(color: Colors.orange.shade300),
+                            padding: const EdgeInsets.symmetric(vertical: 12),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                          ),
+                        ),
+                        if (skippedDates.isNotEmpty) ...[
+                          const SizedBox(height: 8),
+                          OutlinedButton.icon(
+                            key: const Key('resident_resume_dates_button'),
+                            onPressed: isUpdatingSkipDates
+                                ? null
+                                : () => _openResumeSkippedDatesDialog(
+                                      requestId,
+                                      skippedDates,
+                                    ),
+                            icon: const Icon(Icons.event_available_outlined, size: 18),
+                            label: Text(
+                              'Resume Skipped Dates (${skippedDates.length})',
+                              style: const TextStyle(fontWeight: FontWeight.bold),
+                            ),
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: Colors.blue.shade700,
+                              side: BorderSide(color: Colors.blue.shade300),
+                              padding: const EdgeInsets.symmetric(vertical: 12),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                            ),
+                          ),
+                        ],
+                        const SizedBox(height: 12),
+                      ],
+                    );
+                  },
+                ),
+              ],
               Text(
                 'Need to stop this service? Request unsubscribe; future deliveries pause immediately until approved.',
                 style: TextStyle(fontSize: 12.5, color: Colors.grey.shade600),

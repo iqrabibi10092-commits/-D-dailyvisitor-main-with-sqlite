@@ -1,4 +1,4 @@
-﻿import 'dart:convert';
+import 'dart:convert';
 
 import 'package:sqlite3/sqlite3.dart';
 
@@ -410,7 +410,7 @@ class ResidentRequestsHandler {
           return LocalResponse(400, {
             'success': false,
             'message':
-                'Your 1-hour availability (${requestedWindow.startTime}â€“${requestedWindow.endTime}) must fall completely within the provider\'s offered shift on ${dayObj['day_title']}.',
+                'Your 1-hour availability (${requestedWindow.startTime}-${requestedWindow.endTime}) must fall completely within the provider\'s offered shift on ${dayObj['day_title']}.',
           });
         }
       }
@@ -477,7 +477,7 @@ class ResidentRequestsHandler {
         ? (double.tryParse(body['price'].toString()) ?? 0.0)
         : ((providerData['unit_price'] as num?)?.toDouble() ?? 0.0);
     final finalPriceUnit = (subservice['unit'] ?? 'unit').toString();
-    final nowIso = DateTime.now().toUtc().toIso8601String();
+    final nowIso = AppClockHelper.getAppNowIso(db);
 
     return LocalDatabaseManager.instance.runInTransaction((txDb) {
       final insRes = txDb.select(
@@ -505,15 +505,27 @@ class ResidentRequestsHandler {
 
       final residentDisplayName =
           (residentUser['user_name'] ?? 'Resident').toString();
+      final daysLabel = formattedDays
+          .map((d) => (d['day_title'] ?? '').toString().trim())
+          .where((s) => s.isNotEmpty)
+          .join(', ');
+      final timeLabel = (effectiveFromTime.isNotEmpty && effectiveToTime.isNotEmpty)
+          ? '$effectiveFromTime - $effectiveToTime'
+          : '';
       final notificationTitle =
           isExtra ? 'New Extra Service Request' : 'New service request';
-      final notificationMessage = isExtra
+      final baseExtraMsg = isExtra
           ? ExtraDatesHelper.buildExtraGroupedNotificationMessage(
               residentName: residentDisplayName,
               subserviceName: subservice['name']?.toString(),
               normalizedDates: normalizedExtraDates,
             )
-          : 'A resident requested ${subservice['name']}.';
+          : '';
+      final notificationMessage = isExtra
+          ? (timeLabel.isNotEmpty
+              ? '$baseExtraMsg | Available time: $timeLabel'
+              : baseExtraMsg)
+          : '$residentDisplayName requested ${subservice['name']}${timeLabel.isNotEmpty ? ' ($timeLabel)' : ''}${daysLabel.isNotEmpty ? ' on $daysLabel' : ''}.';
 
       final dupNotif = txDb.select(
         '''
@@ -705,7 +717,7 @@ class ResidentRequestsHandler {
             return LocalResponse(400, {
               'success': false,
               'message':
-                  'Your 1-hour availability (${requestedWindow.startTime}â€“${requestedWindow.endTime}) must fall completely within the provider\'s offered shift on ${dayObj['day_title']}.',
+                  'Your 1-hour availability (${requestedWindow.startTime}-${requestedWindow.endTime}) must fall completely within the provider\'s offered shift on ${dayObj['day_title']}.',
             });
           }
         }
@@ -749,6 +761,62 @@ class ResidentRequestsHandler {
       'UPDATE ServiceRequests SET ${setClauses.join(', ')} WHERE request_id = ?;',
       args,
     );
+
+    // Notify provider about updated schedule / days / time / quantity
+    final infoRows = db.select(
+      '''
+      SELECT
+        sr.resident_id,
+        sr.provider_id,
+        substr(sr.from_time, 1, 5) AS from_time,
+        substr(sr.to_time, 1, 5) AS to_time,
+        u_res.user_name AS resident_name,
+        s.name AS subservice_name,
+        sp.user_id AS provider_user_id
+      FROM ServiceRequests sr
+      INNER JOIN Users u_res ON sr.resident_id = u_res.user_id
+      INNER JOIN SubService s ON sr.sub_service_id = s.Id
+      LEFT JOIN ServiceProviders sp ON (sr.provider_id = sp.provider_id OR sr.provider_id = sp.user_id)
+      WHERE sr.request_id = ?
+      LIMIT 1;
+      ''',
+      [requestId],
+    );
+    if (infoRows.isNotEmpty) {
+      final info = infoRows.first;
+      final provUserId = (info['provider_user_id'] ?? info['provider_id']) as int?;
+      final resUserId = info['resident_id'] as int?;
+      if (provUserId != null && provUserId > 0) {
+        final resName = (info['resident_name'] ?? 'Resident').toString();
+        final svcName = (info['subservice_name'] ?? 'service').toString();
+        final daysList = (parsed['days'] is List) ? parsed['days'] as List : const [];
+        final daysLabel = daysList
+            .map((d) => d is Map ? (d['day_title'] ?? d['day'] ?? '').toString().trim() : d.toString().trim())
+            .where((s) => s.isNotEmpty)
+            .join(', ');
+        final fromStr = (parsed['availability_start_time'] ?? info['from_time'] ?? '').toString().trim();
+        final toStr = (parsed['availability_end_time'] ?? info['to_time'] ?? '').toString().trim();
+        final timeLabel = (fromStr.isNotEmpty && toStr.isNotEmpty) ? '$fromStr - $toStr' : fromStr;
+        final notifMsg =
+            '$resName updated $svcName schedule${timeLabel.isNotEmpty ? ' ($timeLabel)' : ''}${daysLabel.isNotEmpty ? ' • Days: $daysLabel' : ''}.';
+        final nowIso = AppClockHelper.getAppNowIso(db);
+        db.execute(
+          '''
+          INSERT INTO Notifications (
+            user_id, request_id, notification_type, title, message, is_read, created_at, sender_user_id
+          ) VALUES (?, ?, 'ResidentMessage', ?, ?, 0, ?, ?);
+          ''',
+          [
+            provUserId,
+            requestId,
+            'Service Schedule Updated',
+            notifMsg,
+            nowIso,
+            resUserId,
+          ],
+        );
+      }
+    }
 
     return LocalResponse(200, {
       'success': true,
@@ -834,6 +902,371 @@ class ResidentRequestsHandler {
       'message': 'Extra service date cancelled successfully.',
       'request_id': requestId,
       'cancelled_date': serviceDate,
+    });
+  }
+
+  static List<String> _normalizeDateList(dynamic rawDates) {
+    final out = <String>[];
+    final seen = <String>{};
+    if (rawDates is List) {
+      for (final item in rawDates) {
+        final formatted = JsonScheduleHelper.formatSqlDate(item);
+        if (formatted != null && formatted.isNotEmpty && seen.add(formatted)) {
+          out.add(formatted);
+        }
+      }
+    } else if (rawDates != null) {
+      final formatted = JsonScheduleHelper.formatSqlDate(rawDates);
+      if (formatted != null && formatted.isNotEmpty && seen.add(formatted)) {
+        out.add(formatted);
+      }
+    }
+    out.sort();
+    return out;
+  }
+
+  static LocalResponse skipDeliveryDates(
+    Database db, {
+    required int requestId,
+    required Map<String, String> headers,
+    required Map<String, dynamic> body,
+  }) {
+    final residentId = int.tryParse(
+      (headers['x-user-id'] ?? body['resident_id'] ?? body['user_id'] ?? '')
+          .toString(),
+    );
+    final dates = _normalizeDateList(body['dates'] ?? body['service_date']);
+
+    if (requestId <= 0 || dates.isEmpty) {
+      return const LocalResponse(400, {
+        'success': false,
+        'message': 'Valid requestId and at least one calendar date are required.',
+      });
+    }
+
+    final rows = db.select(
+      '''
+      SELECT sr.request_id, sr.resident_id, sr.provider_id, sr.status, sr.selected_days,
+             s.name AS service_name,
+             sp.user_id AS provider_user_id,
+             u_res.user_name AS resident_name
+      FROM ServiceRequests sr
+      INNER JOIN SubService s ON sr.sub_service_id = s.Id
+      LEFT JOIN ServiceProviders sp ON (sr.provider_id = sp.provider_id OR sr.provider_id = sp.user_id)
+      LEFT JOIN Users u_res ON sr.resident_id = u_res.user_id
+      WHERE sr.request_id = ?
+      LIMIT 1;
+      ''',
+      [requestId],
+    );
+    if (rows.isEmpty) {
+      return const LocalResponse(404, {
+        'success': false,
+        'message': 'Service subscription not found.',
+      });
+    }
+
+    final sr = rows.first;
+    if (residentId != null && residentId > 0 && sr['resident_id'] != residentId) {
+      return const LocalResponse(403, {
+        'success': false,
+        'message': 'Unauthorized: You do not own this service subscription.',
+      });
+    }
+
+    final statusUpper = (sr['status'] ?? '').toString().trim().toUpperCase();
+    if (statusUpper != 'ACCEPTED' && statusUpper != 'ACTIVE') {
+      return const LocalResponse(400, {
+        'success': false,
+        'message': 'Only active subscriptions can skip delivery dates.',
+      });
+    }
+
+    final scheduleData = JsonScheduleHelper.parseSelectedDaysSafe(sr['selected_days']);
+    if ((scheduleData['request_kind'] ?? '').toString().toLowerCase() == 'extra') {
+      return const LocalResponse(400, {
+        'success': false,
+        'message': 'Use extra date cancellation for extra requests.',
+      });
+    }
+    if (JsonScheduleHelper.getLifecycleInfo(scheduleData).isEnded) {
+      return const LocalResponse(400, {
+        'success': false,
+        'message': 'Cannot skip dates on an ended subscription.',
+      });
+    }
+
+    final todayStr = AppClockHelper.getAppTodayDateString(db);
+    final visitStatuses = scheduleData['visit_statuses'] is Map
+        ? Map<String, dynamic>.from(scheduleData['visit_statuses'] as Map)
+        : <String, dynamic>{};
+
+    // 1. Protect past, In Progress, Arrived, and Completed dates
+    for (final d in dates) {
+      if (d.compareTo(todayStr) < 0) {
+        return LocalResponse(400, {
+          'success': false,
+          'message': 'Cannot skip past date $d (today is $todayStr).',
+        });
+      }
+      final vEntry = visitStatuses[d];
+      final vStatus = vEntry is Map ? (vEntry['status'] ?? '').toString().trim() : '';
+      if (vStatus == 'In Progress' || vStatus == 'Arrived' || vStatus == 'Completed') {
+        return LocalResponse(400, {
+          'success': false,
+          'message': 'Cannot skip $d because that delivery is already $vStatus.',
+        });
+      }
+      final attRows = db.select(
+        '''
+        SELECT attendance_status FROM DeliveryAttendances
+        WHERE request_id = ? AND substr(delivery_date, 1, 10) = ?
+        LIMIT 1;
+        ''',
+        [requestId, d],
+      );
+      if (attRows.isNotEmpty) {
+        final attSt = (attRows.first['attendance_status'] ?? '').toString().trim();
+        if (attSt == 'Confirmed' ||
+            attSt == 'Auto-confirmed' ||
+            attSt == 'Awaiting Resident') {
+          return LocalResponse(400, {
+            'success': false,
+            'message': 'Cannot skip $d because delivery attendance is already $attSt.',
+          });
+        }
+      }
+    }
+
+    // 2. Option A: Block skipping any date with Pending or Accepted sharing arrangement
+    final arrRows = db.select(
+      '''
+      SELECT a.arrangement_id, substr(a.service_date, 1, 10) AS service_date, a.status,
+             u_rec.user_name AS recipient_name
+      FROM ResidentNeighbourArrangements a
+      LEFT JOIN Users u_rec ON a.recipient_user_id = u_rec.user_id
+      WHERE a.service_request_id = ?
+        AND a.status IN ('Pending', 'Accepted');
+      ''',
+      [requestId],
+    );
+    final sharedArrs = scheduleData['shared_arrangements'] is Map
+        ? Map<String, dynamic>.from(scheduleData['shared_arrangements'] as Map)
+        : <String, dynamic>{};
+
+    for (final a in arrRows) {
+      final aId = a['arrangement_id'].toString();
+      final aStatus = (a['status'] ?? '').toString();
+      final recName = (a['recipient_name'] ?? 'your friend').toString().trim();
+      final sharedDatesForArr = <String>{};
+      final baseD = a['service_date']?.toString();
+      if (baseD != null && baseD.isNotEmpty) sharedDatesForArr.add(baseD);
+      final metaEntry = sharedArrs[aId];
+      if (metaEntry is Map && metaEntry['selected_dates'] is List) {
+        for (final sd in metaEntry['selected_dates'] as List) {
+          final clean = JsonScheduleHelper.formatSqlDate(sd);
+          if (clean != null && clean.isNotEmpty) sharedDatesForArr.add(clean);
+        }
+      }
+      for (final d in dates) {
+        if (sharedDatesForArr.contains(d)) {
+          return LocalResponse(409, {
+            'success': false,
+            'message':
+                'Cannot skip $d because it has a $aStatus sharing arrangement with $recName. Manage or cancel the sharing arrangement first.',
+          });
+        }
+      }
+    }
+
+    final existingCancelled = _normalizeDateList(scheduleData['cancelled_dates']);
+    final newlySkipped = dates.where((d) => !existingCancelled.contains(d)).toList();
+    if (newlySkipped.isEmpty) {
+      return const LocalResponse(400, {
+        'success': false,
+        'message': 'Selected date(s) are already skipped.',
+      });
+    }
+
+    final updatedCancelled = {...existingCancelled, ...newlySkipped}.toList()..sort();
+    final nowIso = AppClockHelper.getAppNowIso(db);
+
+    LocalDatabaseManager.instance.runInTransaction((txDb) {
+      scheduleData['cancelled_dates'] = updatedCancelled;
+      for (final d in newlySkipped) {
+        final prev = visitStatuses[d] is Map
+            ? Map<String, dynamic>.from(visitStatuses[d] as Map)
+            : <String, dynamic>{};
+        visitStatuses[d] = {
+          ...prev,
+          'status': 'Cancelled',
+          'skip_type': 'Skipped',
+          'cancelled_at': nowIso,
+          'cancelled_by': 'Resident',
+        };
+      }
+      scheduleData['visit_statuses'] = visitStatuses;
+
+      txDb.execute(
+        'UPDATE ServiceRequests SET selected_days = ? WHERE request_id = ?;',
+        [jsonEncode(scheduleData), requestId],
+      );
+
+      final provUserId = sr['provider_user_id'] as int?;
+      if (provUserId != null && provUserId > 0) {
+        final resName = (sr['resident_name'] ?? 'Resident').toString().trim();
+        final svcName = (sr['service_name'] ?? 'service').toString().trim();
+        final formattedDates =
+            AlternateAssignmentHelper.formatCalendarDates(newlySkipped);
+        final dateLabel =
+            formattedDates.isNotEmpty ? formattedDates : newlySkipped.join(', ');
+        txDb.execute(
+          '''
+          INSERT INTO Notifications (
+            user_id, request_id, notification_type, title, message, is_read, created_at, service_date, sender_user_id
+          ) VALUES (?, ?, 'ServicePaused', 'Delivery Skipped', ?, 0, ?, ?, ?);
+          ''',
+          [
+            provUserId,
+            requestId,
+            '$resName has skipped $svcName delivery on $dateLabel.',
+            nowIso,
+            newlySkipped.first,
+            sr['resident_id'],
+          ],
+        );
+      }
+    });
+
+    return LocalResponse(200, {
+      'success': true,
+      'message': 'Selected delivery date(s) skipped successfully.',
+      'request_id': requestId,
+      'skipped_dates': newlySkipped,
+      'cancelled_dates': updatedCancelled,
+    });
+  }
+
+  static LocalResponse resumeDeliveryDates(
+    Database db, {
+    required int requestId,
+    required Map<String, String> headers,
+    required Map<String, dynamic> body,
+  }) {
+    final residentId = int.tryParse(
+      (headers['x-user-id'] ?? body['resident_id'] ?? body['user_id'] ?? '')
+          .toString(),
+    );
+    final dates = _normalizeDateList(body['dates'] ?? body['service_date']);
+
+    if (requestId <= 0 || dates.isEmpty) {
+      return const LocalResponse(400, {
+        'success': false,
+        'message': 'Valid requestId and at least one skipped date are required.',
+      });
+    }
+
+    final rows = db.select(
+      '''
+      SELECT sr.request_id, sr.resident_id, sr.provider_id, sr.status, sr.selected_days,
+             s.name AS service_name,
+             sp.user_id AS provider_user_id,
+             u_res.user_name AS resident_name
+      FROM ServiceRequests sr
+      INNER JOIN SubService s ON sr.sub_service_id = s.Id
+      LEFT JOIN ServiceProviders sp ON (sr.provider_id = sp.provider_id OR sr.provider_id = sp.user_id)
+      LEFT JOIN Users u_res ON sr.resident_id = u_res.user_id
+      WHERE sr.request_id = ?
+      LIMIT 1;
+      ''',
+      [requestId],
+    );
+    if (rows.isEmpty) {
+      return const LocalResponse(404, {
+        'success': false,
+        'message': 'Service subscription not found.',
+      });
+    }
+
+    final sr = rows.first;
+    if (residentId != null && residentId > 0 && sr['resident_id'] != residentId) {
+      return const LocalResponse(403, {
+        'success': false,
+        'message': 'Unauthorized: You do not own this service subscription.',
+      });
+    }
+
+    final scheduleData = JsonScheduleHelper.parseSelectedDaysSafe(sr['selected_days']);
+    if (JsonScheduleHelper.getLifecycleInfo(scheduleData).isEnded) {
+      return const LocalResponse(400, {
+        'success': false,
+        'message': 'Cannot resume dates on an ended subscription.',
+      });
+    }
+
+    final existingCancelled = _normalizeDateList(scheduleData['cancelled_dates']);
+    final toResume = dates.where((d) => existingCancelled.contains(d)).toList();
+    if (toResume.isEmpty) {
+      return const LocalResponse(400, {
+        'success': false,
+        'message': 'None of the selected dates are currently skipped.',
+      });
+    }
+
+    final remainingCancelled =
+        existingCancelled.where((d) => !toResume.contains(d)).toList();
+    final visitStatuses = scheduleData['visit_statuses'] is Map
+        ? Map<String, dynamic>.from(scheduleData['visit_statuses'] as Map)
+        : <String, dynamic>{};
+    final nowIso = AppClockHelper.getAppNowIso(db);
+
+    LocalDatabaseManager.instance.runInTransaction((txDb) {
+      scheduleData['cancelled_dates'] = remainingCancelled;
+      for (final d in toResume) {
+        final prev = visitStatuses[d];
+        if (prev is Map && (prev['status'] ?? '').toString() == 'Cancelled') {
+          visitStatuses.remove(d);
+        }
+      }
+      scheduleData['visit_statuses'] = visitStatuses;
+
+      txDb.execute(
+        'UPDATE ServiceRequests SET selected_days = ? WHERE request_id = ?;',
+        [jsonEncode(scheduleData), requestId],
+      );
+
+      final provUserId = sr['provider_user_id'] as int?;
+      if (provUserId != null && provUserId > 0) {
+        final resName = (sr['resident_name'] ?? 'Resident').toString().trim();
+        final svcName = (sr['service_name'] ?? 'service').toString().trim();
+        final formattedDates =
+            AlternateAssignmentHelper.formatCalendarDates(toResume);
+        final dateLabel =
+            formattedDates.isNotEmpty ? formattedDates : toResume.join(', ');
+        txDb.execute(
+          '''
+          INSERT INTO Notifications (
+            user_id, request_id, notification_type, title, message, is_read, created_at, service_date, sender_user_id
+          ) VALUES (?, ?, 'ServiceResumed', 'Delivery Resumed', ?, 0, ?, ?, ?);
+          ''',
+          [
+            provUserId,
+            requestId,
+            '$resName has resumed $svcName delivery on $dateLabel.',
+            nowIso,
+            toResume.first,
+            sr['resident_id'],
+          ],
+        );
+      }
+    });
+
+    return LocalResponse(200, {
+      'success': true,
+      'message': 'Selected delivery date(s) resumed successfully.',
+      'request_id': requestId,
+      'resumed_dates': toResume,
+      'cancelled_dates': remainingCancelled,
     });
   }
 
@@ -1036,7 +1469,7 @@ class ResidentRequestsHandler {
         });
       }
 
-      final nowIso = DateTime.now().toUtc().toIso8601String();
+      final nowIso = AppClockHelper.getAppNowIso(txDb);
       normalizedDates[targetIdx] = {
         ...normalizedDates[targetIdx],
         'status': decision,

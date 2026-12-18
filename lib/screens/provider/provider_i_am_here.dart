@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
@@ -28,12 +30,20 @@ class ProviderIAmHereScreen extends StatefulWidget {
   final ApiGetFn? apiGet;
   final ApiPostFn? apiPost;
   final LatLng? initialLocation;
+  final int? targetResidentId;
+  final int? targetRequestId;
+  final String? targetServiceName;
+  final bool autoStartSimulation;
 
   const ProviderIAmHereScreen({
     super.key,
     this.apiGet,
     this.apiPost,
     this.initialLocation,
+    this.targetResidentId,
+    this.targetRequestId,
+    this.targetServiceName,
+    this.autoStartSimulation = false,
   });
 
   @override
@@ -43,15 +53,25 @@ class ProviderIAmHereScreen extends StatefulWidget {
 class ProviderIAmHereScreenState extends State<ProviderIAmHereScreen> {
   LatLng? selectedLocation;
   LatLng? lastSavedLocation;
+  LatLng? serviceAreaCenter;
+  bool hasCheckedSavedBaseLocation = false;
   bool isSavingLocation = false;
   late final MapController _mapController;
 
   List<ProviderCustomerModel> activeCustomers = [];
+  List<Map<String, dynamic>> _activeServices = [];
+  int? _activeVisitResidentId;
+  int? _activeVisitSubServiceId;
+  int? _activeVisitProviderId;
+  String? _activeVisitServiceName;
   bool isLoadingData = true;
   String? loadError;
   ProviderCustomerModel? selectedCustomer;
   LatLng? _searchedLocation;
   String? _searchedPlaceTitle;
+  Timer? _simTimer;
+  bool _isSimulating = false;
+  ProviderCustomerModel? _simTarget;
 
   // Default camera center (Rawalpindi City Center) — view only, never saved as selection
   static const LatLng _defaultCenter = LatLng(33.5970, 73.0550);
@@ -68,6 +88,7 @@ class ProviderIAmHereScreenState extends State<ProviderIAmHereScreen> {
 
   @override
   void dispose() {
+    _simTimer?.cancel();
     _mapController.dispose();
     super.dispose();
   }
@@ -122,6 +143,96 @@ class ProviderIAmHereScreenState extends State<ProviderIAmHereScreen> {
         // Fallback or ignore if history request fails
       }
 
+      // 1b. Retrieve provider's saved base/service location (service-area circle centre)
+      LatLng? baseLoc;
+      try {
+        final baseRes = await getter(
+          '/api/provider/location/$userId',
+          headers: {'x-user-id': '$userId'},
+        );
+        if (baseRes is Map && baseRes['location'] is Map) {
+          final locMap = Map<String, dynamic>.from(baseRes['location'] as Map);
+          final bLat = double.tryParse((locMap['latitude'] ?? '').toString());
+          final bLon = double.tryParse((locMap['longitude'] ?? '').toString());
+          if (bLat != null && bLon != null) {
+            baseLoc = LatLng(bLat, bLon);
+          }
+        }
+      } catch (_) {}
+
+      // 1c. Retrieve provider's active services & configured service radii
+      List<Map<String, dynamic>> activeServicesList = [];
+      try {
+        final svcRes = await getter(
+          '/api/provider/$userId',
+          headers: {'x-user-id': '$userId'},
+        );
+        if (svcRes is Map) {
+          final rawList = svcRes['active_services'] is List
+              ? svcRes['active_services'] as List
+              : (svcRes['services'] is List ? svcRes['services'] as List : const []);
+          activeServicesList = rawList
+              .whereType<Map>()
+              .map((m) => Map<String, dynamic>.from(m))
+              .where((m) => m['is_active'] == null || m['is_active'] == true || m['is_active'] == 1)
+              .toList();
+        }
+      } catch (_) {}
+
+      Map<String, dynamic>? matchedSharedVisit;
+      int? visitResidentId;
+      int? visitSubServiceId;
+      int? visitProviderId;
+      String? visitServiceName;
+      try {
+        final visitsRes = await getter(
+          '/api/visits/provider/$userId',
+          headers: {'x-user-id': '$userId'},
+        );
+        if (visitsRes is Map && visitsRes['visits'] is List) {
+          final visitsList = (visitsRes['visits'] as List)
+              .whereType<Map>()
+              .map((m) => Map<String, dynamic>.from(m))
+              .toList();
+          final activeList = visitsList.where((v) {
+            final st = (v['status'] ?? '').toString().trim().toLowerCase();
+            return st == 'in progress' || st == 'arrived';
+          }).toList();
+          Map<String, dynamic>? matchedVisit;
+          if (widget.targetRequestId != null) {
+            matchedVisit = activeList
+                .where((v) => int.tryParse((v['request_id'] ?? '').toString()) == widget.targetRequestId)
+                .firstOrNull;
+          }
+          matchedVisit ??= widget.targetResidentId != null
+              ? activeList
+                  .where((v) =>
+                      int.tryParse((v['deliver_to_user_id'] ?? '').toString()) ==
+                          widget.targetResidentId ||
+                      int.tryParse((v['resident_id'] ?? '').toString()) ==
+                          widget.targetResidentId)
+                  .firstOrNull
+              : null;
+          matchedVisit ??= activeList.firstOrNull;
+          if (matchedVisit != null) {
+            final isSharedDeliv = matchedVisit['is_shared_delivery'] == true;
+            if (isSharedDeliv) matchedSharedVisit = matchedVisit;
+            visitResidentId = (isSharedDeliv && matchedVisit['deliver_to_user_id'] != null)
+                ? int.tryParse(matchedVisit['deliver_to_user_id'].toString())
+                : int.tryParse((matchedVisit['resident_id'] ?? '').toString());
+            visitSubServiceId = int.tryParse((matchedVisit['sub_service_id'] ?? '').toString());
+            visitProviderId = int.tryParse((matchedVisit['provider_id'] ?? '').toString());
+            final rawSName = (matchedVisit['sub_service_name'] ??
+                    matchedVisit['service'] ??
+                    matchedVisit['service_name'] ??
+                    '')
+                .toString()
+                .trim();
+            if (rawSName.isNotEmpty) visitServiceName = rawSName;
+          }
+        }
+      } catch (_) {}
+
       // 2. Retrieve active subscribed customers for this authenticated provider
       List<ProviderCustomerModel> customersList = [];
       try {
@@ -147,19 +258,83 @@ class ProviderIAmHereScreenState extends State<ProviderIAmHereScreen> {
         // Fallback or ignore if customers request fails
       }
 
+      // 2b. If active visit is a shared delivery to R2 (who may not be a direct subscriber),
+      // include R2 on the map using R2's coordinates from the confirmed shared visit.
+      if (matchedSharedVisit != null && visitResidentId != null) {
+        final alreadyInList = customersList.any((c) => c.residentId == visitResidentId);
+        final r2Lat = double.tryParse((matchedSharedVisit['resident_lat'] ?? '').toString());
+        final r2Lon = double.tryParse((matchedSharedVisit['resident_lon'] ?? '').toString());
+        if (!alreadyInList && r2Lat != null && r2Lon != null) {
+          final r2Name = (matchedSharedVisit['deliver_to_name'] ?? 'Shared Recipient').toString();
+          final r2Addr = (matchedSharedVisit['destination_address'] ??
+                  matchedSharedVisit['resident_address'] ??
+                  'Shared delivery location')
+              .toString();
+          customersList.add(
+            ProviderCustomerModel.fromJson({
+              'resident_id': visitResidentId,
+              'resident_name': r2Name,
+              'resident_address': r2Addr,
+              'resident_lat': r2Lat,
+              'resident_lon': r2Lon,
+              'address': {
+                'title': matchedSharedVisit['house_name'] ?? r2Name,
+                'area': matchedSharedVisit['area'],
+                'city': matchedSharedVisit['city'],
+                'latitude': r2Lat,
+                'longitude': r2Lon,
+                'formatted_address': r2Addr,
+              },
+              'services': [
+                {
+                  'request_id': matchedSharedVisit['request_id'],
+                  'service_name': matchedSharedVisit['sub_service_name'] ??
+                      matchedSharedVisit['service'] ??
+                      'Shared Service',
+                  'display_service': matchedSharedVisit['service'] ?? 'Shared Service',
+                  'status': 'Accepted',
+                },
+              ],
+            }),
+          );
+        }
+      }
+
       if (!mounted) return;
 
       setState(() {
         isLoadingData = false;
         lastSavedLocation = savedLoc;
+        serviceAreaCenter = baseLoc;
+        hasCheckedSavedBaseLocation = true;
+        _activeServices = activeServicesList;
+        _activeVisitResidentId = visitResidentId ??
+            (widget.autoStartSimulation ? widget.targetResidentId : null);
+        _activeVisitSubServiceId = visitSubServiceId;
+        _activeVisitProviderId = visitProviderId;
+        _activeVisitServiceName = visitServiceName ??
+            (widget.autoStartSimulation ? widget.targetServiceName : null);
         selectedLocation = widget.initialLocation ?? savedLoc;
         activeCustomers = customersList;
+        if (widget.targetResidentId != null) {
+          selectedCustomer = customersList
+              .where((c) => c.residentId == widget.targetResidentId)
+              .firstOrNull;
+        }
+        selectedCustomer ??= customersList.isNotEmpty ? customersList.first : null;
       });
 
-      // Move camera to provider location or first customer location or default center
+      if (widget.autoStartSimulation && selectedCustomer != null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _startRideSimulation(selectedCustomer!);
+        });
+      }
+
+      // Move camera to provider location or saved base location or first customer location or default center
       WidgetsBinding.instance.addPostFrameCallback((_) {
         try {
           final target = selectedLocation ??
+              serviceAreaCenter ??
               (activeCustomers.isNotEmpty
                   ? LatLng(activeCustomers.first.address.latitude!,
                       activeCustomers.first.address.longitude!)
@@ -201,6 +376,156 @@ class ProviderIAmHereScreenState extends State<ProviderIAmHereScreen> {
     } catch (_) {}
 
     _autoSaveLocation(point);
+  }
+
+  void _stopRideSimulation({String? message}) {
+    _simTimer?.cancel();
+    _simTimer = null;
+    if (!mounted) return;
+    setState(() {
+      _isSimulating = false;
+      _simTarget = null;
+    });
+    if (message != null) {
+      _showMessage(message, isError: false);
+    }
+  }
+
+  int? get _effectiveActiveVisitResidentId {
+    if (_isSimulating && _simTarget != null) {
+      return _simTarget!.residentId;
+    }
+    return _activeVisitResidentId;
+  }
+
+  static String _formatRadiusKm(double km) {
+    if (km == km.roundToDouble()) {
+      return km.round().toString();
+    }
+    return km.toStringAsFixed(1);
+  }
+
+  ({double? radiusKm, String? label}) _resolveServiceAreaDisplay() {
+    double? maxRadiusKm;
+    for (final svc in _activeServices) {
+      final r = double.tryParse((svc['service_radius_km'] ?? '').toString());
+      if (r != null && r > 0) {
+        if (maxRadiusKm == null || r > maxRadiusKm) {
+          maxRadiusKm = r;
+        }
+      }
+    }
+    if (maxRadiusKm == null) {
+      return (radiusKm: null, label: null);
+    }
+
+    final activeResId = _effectiveActiveVisitResidentId;
+    if (activeResId != null) {
+      Map<String, dynamic>? matchedSvc;
+      if (_activeVisitSubServiceId != null) {
+        matchedSvc = _activeServices.where((s) {
+          final sid = int.tryParse((s['sub_service_id'] ?? s['subservice_id'] ?? '').toString());
+          return sid == _activeVisitSubServiceId;
+        }).firstOrNull;
+      }
+      if (matchedSvc == null && _activeVisitProviderId != null) {
+        matchedSvc = _activeServices.where((s) {
+          final pid = int.tryParse((s['provider_id'] ?? '').toString());
+          return pid == _activeVisitProviderId;
+        }).firstOrNull;
+      }
+      if (matchedSvc != null) {
+        final r = double.tryParse((matchedSvc['service_radius_km'] ?? '').toString());
+        if (r != null && r > 0) {
+          final svcName = (_activeVisitServiceName ??
+                  matchedSvc['sub_service_name'] ??
+                  matchedSvc['service_name'] ??
+                  '')
+              .toString()
+              .trim();
+          if (svcName.isNotEmpty) {
+            return (
+              radiusKm: r,
+              label: '$svcName service area: ${_formatRadiusKm(r)} km',
+            );
+          }
+        }
+      }
+    }
+
+    return (
+      radiusKm: maxRadiusKm,
+      label: 'Maximum service area: ${_formatRadiusKm(maxRadiusKm)} km',
+    );
+  }
+
+  void _startRideSimulation(ProviderCustomerModel target) {
+    if (target.address.latitude == null || target.address.longitude == null) {
+      _showMessage('Customer location coordinates are missing.', isError: true);
+      return;
+    }
+    _simTimer?.cancel();
+    final dest = LatLng(target.address.latitude!, target.address.longitude!);
+    var current = selectedLocation ??
+        LatLng(dest.latitude - 0.008, dest.longitude - 0.008);
+
+    setState(() {
+      selectedCustomer = target;
+      _simTarget = target;
+      selectedLocation = current;
+      _isSimulating = true;
+    });
+
+    _postSimulatedPoint(current);
+
+    _simTimer = Timer.periodic(const Duration(seconds: 2), (_) {
+      if (!mounted) {
+        _simTimer?.cancel();
+        return;
+      }
+      final distMeters = const Distance().as(LengthUnit.Meter, current, dest);
+      if (distMeters <= 30) {
+        _stopRideSimulation(
+          message: "Arrived near ${target.residentName}'s house!",
+        );
+        return;
+      }
+      final nextLat = current.latitude + (dest.latitude - current.latitude) * 0.22;
+      final nextLon = current.longitude + (dest.longitude - current.longitude) * 0.22;
+      current = LatLng(nextLat, nextLon);
+      setState(() {
+        selectedLocation = current;
+      });
+      try {
+        _mapController.move(current, _mapController.camera.zoom);
+      } catch (_) {}
+      _postSimulatedPoint(current);
+    });
+  }
+
+  Future<void> _postSimulatedPoint(LatLng point) async {
+    final userId = currentUser?.userId;
+    if (userId == null) return;
+    try {
+      final poster = widget.apiPost ??
+          (endpoint, {body, headers}) => ApiService.post(
+                endpoint,
+                body: body,
+              );
+      await poster(
+        '/api/provider/location-history',
+        body: {
+          'provider_user_id': userId,
+          'latitude': point.latitude,
+          'longitude': point.longitude,
+        },
+      );
+      if (mounted) {
+        setState(() {
+          lastSavedLocation = point;
+        });
+      }
+    } catch (_) {}
   }
 
   void _onMapTapped(TapPosition tapPosition, LatLng point) {
@@ -273,7 +598,9 @@ class ProviderIAmHereScreenState extends State<ProviderIAmHereScreen> {
   @override
   Widget build(BuildContext context) {
     final LatLng initialCameraPosition =
-        selectedLocation ?? lastSavedLocation ?? _defaultCenter;
+        selectedLocation ?? serviceAreaCenter ?? lastSavedLocation ?? _defaultCenter;
+    final areaDisplay = _resolveServiceAreaDisplay();
+    final activeVisitResId = _effectiveActiveVisitResidentId;
 
     return Scaffold(
       backgroundColor: Colors.white,
@@ -324,6 +651,37 @@ class ProviderIAmHereScreenState extends State<ProviderIAmHereScreen> {
             ),
             children: [
               const OfflineAwareTileLayers(),
+              if (serviceAreaCenter != null && areaDisplay.radiusKm != null)
+                CircleLayer(
+                  circles: [
+                    CircleMarker(
+                      point: serviceAreaCenter!,
+                      radius: areaDisplay.radiusKm! * 1000.0,
+                      useRadiusInMeter: true,
+                      color: Colors.blue.withValues(alpha: 0.10),
+                      borderColor: Colors.blue.shade700.withValues(alpha: 0.65),
+                      borderStrokeWidth: 2.0,
+                    ),
+                  ],
+                ),
+              if (selectedLocation != null &&
+                  (_simTarget ?? selectedCustomer) != null &&
+                  (_simTarget ?? selectedCustomer)!.hasValidCoordinates)
+                PolylineLayer(
+                  polylines: [
+                    Polyline(
+                      points: [
+                        selectedLocation!,
+                        LatLng(
+                          (_simTarget ?? selectedCustomer)!.address.latitude!,
+                          (_simTarget ?? selectedCustomer)!.address.longitude!,
+                        ),
+                      ],
+                      color: Colors.blue.shade700,
+                      strokeWidth: 4.0,
+                    ),
+                  ],
+                ),
               MarkerLayer(
                 markers: [
                   // PROVIDER'S MARKER (Distinct Blue Style with "You" Badge)
@@ -369,56 +727,81 @@ class ProviderIAmHereScreenState extends State<ProviderIAmHereScreen> {
                       ),
                     ),
 
-                  // ACTIVE CUSTOMER MARKERS (Distinct Deep Orange Style)
+                  // ACTIVE CUSTOMER MARKERS (Highlighted during active visit; others visually dimmed)
                   for (final customer in activeCustomers)
                     Marker(
                       point: LatLng(customer.address.latitude!,
                           customer.address.longitude!),
-                      width: 65,
-                      height: 65,
+                      width: 72,
+                      height: 70,
                       alignment: Alignment.topCenter,
-                      child: GestureDetector(
-                        onTap: () {
-                          setState(() {
-                            selectedCustomer = customer;
-                          });
-                        },
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 6, vertical: 2),
-                              decoration: BoxDecoration(
-                                color: Colors.deepOrange.shade700,
-                                borderRadius: BorderRadius.circular(6),
-                                boxShadow: const [
-                                  BoxShadow(
-                                    color: Colors.black26,
-                                    blurRadius: 4,
-                                    offset: Offset(0, 1),
+                      child: Builder(
+                        builder: (context) {
+                          final hasActiveVisit = activeVisitResId != null;
+                          final isHighlighted =
+                              hasActiveVisit && customer.residentId == activeVisitResId;
+                          final isDimmed = hasActiveVisit && !isHighlighted;
+                          final markerColor = isHighlighted
+                              ? Colors.green.shade600
+                              : (isDimmed
+                                  ? Colors.grey.shade400
+                                  : Colors.deepOrange.shade700);
+                          final badgeColor = isHighlighted
+                              ? Colors.green.shade700
+                              : (isDimmed
+                                  ? Colors.grey.shade500
+                                  : Colors.deepOrange.shade700);
+                          return GestureDetector(
+                            key: Key('customer_marker_${customer.residentId}'),
+                            onTap: () {
+                              setState(() {
+                                selectedCustomer = customer;
+                              });
+                            },
+                            child: Opacity(
+                              opacity: isDimmed ? 0.65 : 1.0,
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 6, vertical: 2),
+                                    decoration: BoxDecoration(
+                                      color: badgeColor,
+                                      borderRadius: BorderRadius.circular(6),
+                                      border: isHighlighted
+                                          ? Border.all(color: Colors.white, width: 1.5)
+                                          : null,
+                                      boxShadow: const [
+                                        BoxShadow(
+                                          color: Colors.black26,
+                                          blurRadius: 4,
+                                          offset: Offset(0, 1),
+                                        ),
+                                      ],
+                                    ),
+                                    child: Text(
+                                      customer.residentName.trim().split(' ').first,
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 9.5,
+                                        fontWeight: FontWeight.bold,
+                                      ),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Icon(
+                                    Icons.location_on,
+                                    size: isHighlighted ? 38 : 34,
+                                    color: markerColor,
                                   ),
                                 ],
                               ),
-                              child: Text(
-                                customer.residentName.trim().split(' ').first,
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 9.5,
-                                  fontWeight: FontWeight.bold,
-                                ),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                              ),
                             ),
-                            const SizedBox(height: 2),
-                            Icon(
-                              Icons.location_on,
-                              size: 34,
-                              color: Colors.deepOrange.shade700,
-                            ),
-                          ],
-                        ),
+                          );
+                        },
                       ),
                     ),
 
@@ -564,55 +947,109 @@ class ProviderIAmHereScreenState extends State<ProviderIAmHereScreen> {
                       ),
                     ),
 
-                    // Provider "You" indicator badge
-                    Container(
+                    // Simulate Ride / Stop Route toggle badge
+                    if (activeCustomers.isNotEmpty)
+                      GestureDetector(
+                        onTap: () {
+                          if (_isSimulating) {
+                            _stopRideSimulation(message: 'Route simulation stopped.');
+                          } else {
+                            final target = selectedCustomer ?? activeCustomers.first;
+                            _startRideSimulation(target);
+                          }
+                        },
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 10, vertical: 5),
+                          decoration: BoxDecoration(
+                            color: _isSimulating
+                                ? Colors.red.shade600
+                                : Colors.blue.shade700,
+                            borderRadius: BorderRadius.circular(20),
+                            boxShadow: [
+                              BoxShadow(
+                                color: Colors.black.withValues(alpha: 0.12),
+                                blurRadius: 4,
+                              ),
+                            ],
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                _isSimulating ? Icons.stop : Icons.navigation,
+                                size: 14,
+                                color: Colors.white,
+                              ),
+                              const SizedBox(width: 4),
+                              Text(
+                                _isSimulating ? "Stop Route" : "Simulate Ride",
+                                style: const TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.bold,
+                                  color: Colors.white,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+
+                // Service-Area Radius Label or Missing Base Location Notice
+                if (hasCheckedSavedBaseLocation &&
+                    !isLoadingData &&
+                    (serviceAreaCenter == null || areaDisplay.label != null)) ...[
+                  const SizedBox(height: 6),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Container(
                       padding: const EdgeInsets.symmetric(
                           horizontal: 10, vertical: 5),
                       decoration: BoxDecoration(
-                        color: selectedLocation != null
-                            ? Colors.blue.shade50
-                            : Colors.grey.shade100,
-                        borderRadius: BorderRadius.circular(20),
+                        color: serviceAreaCenter == null
+                            ? Colors.amber.shade50
+                            : Colors.blue.shade50,
+                        borderRadius: BorderRadius.circular(16),
                         border: Border.all(
-                          color: selectedLocation != null
-                              ? Colors.blue.shade200
-                              : Colors.grey.shade300,
+                          color: serviceAreaCenter == null
+                              ? Colors.amber.shade300
+                              : Colors.blue.shade200,
                         ),
-                        boxShadow: [
-                          BoxShadow(
-                            color: Colors.black.withValues(alpha: 0.05),
-                            blurRadius: 4,
-                          ),
-                        ],
                       ),
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           Icon(
-                            Icons.person_pin_circle,
-                            size: 16,
-                            color: selectedLocation != null
-                                ? Colors.blue.shade700
-                                : Colors.grey.shade600,
+                            serviceAreaCenter == null
+                                ? Icons.location_off_outlined
+                                : Icons.radar,
+                            size: 15,
+                            color: serviceAreaCenter == null
+                                ? Colors.amber.shade900
+                                : Colors.blue.shade800,
                           ),
-                          const SizedBox(width: 4),
-                          Text(
-                            selectedLocation != null
-                                ? "Location Saved"
-                                : "Location Not Set",
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              fontWeight: FontWeight.w600,
-                              color: selectedLocation != null
-                                  ? Colors.blue.shade900
-                                  : Colors.grey.shade700,
+                          const SizedBox(width: 6),
+                          Flexible(
+                            child: Text(
+                              serviceAreaCenter == null
+                                  ? 'Saved service location is unavailable. Service-area circle cannot be shown.'
+                                  : areaDisplay.label!,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                                color: serviceAreaCenter == null
+                                    ? Colors.amber.shade900
+                                    : Colors.blue.shade900,
+                              ),
                             ),
                           ),
                         ],
                       ),
                     ),
-                  ],
-                ),
+                  ),
+                ],
               ],
             ),
           ),

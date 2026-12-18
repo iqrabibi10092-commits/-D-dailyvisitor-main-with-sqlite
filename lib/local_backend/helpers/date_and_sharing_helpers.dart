@@ -1,4 +1,4 @@
-﻿import '../helpers/app_helpers.dart';
+import '../helpers/app_helpers.dart';
 
 class ExtraDatesHelper {
   static const List<String> _days = [
@@ -154,7 +154,7 @@ class ExtraDatesHelper {
       final day = d['day_name'] ?? getDayNameFromYmd(d['date']);
       final readable = formatReadableExtraDate(d['date']);
       final st = normalizeDateStatus(d['status']);
-      lines.add('${i + 1}. $day â€“ $readable â€“ $st');
+      lines.add('${i + 1}. $day - $readable - $st');
     }
     return lines;
   }
@@ -270,14 +270,52 @@ class AlternateAssignmentHelper {
         final rawD = entry['service_date']?.toString();
         final entryDate = rawD != null && rawD.length >= 10 ? rawD.substring(0, 10) : rawD;
         final recUid = _asInt(entry['recipient_user_id']);
-        if (entryStatus == 'accepted' && entryDate == cleanDate && recUid != null) {
-          result.hasAlternateRecipient = true;
-          result.isResidentSharedAway = true;
-          result.alternateRecipientUserId = recUid;
-          result.alternateRecipientName = entry['recipient_name']?.toString();
-          result.alternateDeliveryAddress = entry['delivery_address']?.toString();
-          result.arrangementId = _asInt(entry['arrangement_id']);
-          result.alternateUserRole = 'RESIDENT';
+        bool matchesDate = entryDate == cleanDate;
+        if (!matchesDate && entry['selected_dates'] is List) {
+          final selDates = (entry['selected_dates'] as List)
+              .map((d) => d.toString().trim())
+              .where((s) => s.length >= 10)
+              .map((s) => s.substring(0, 10))
+              .toSet();
+          if (selDates.contains(cleanDate)) {
+            matchesDate = true;
+          }
+        }
+        if (!matchesDate &&
+            entry['selected_dates'] == null &&
+            entryDate != null &&
+            cleanDate.compareTo(entryDate) >= 0 &&
+            entry['selected_days'] is List) {
+          final targetWeekday =
+              GeoHelper.getDayNameFromDateString(cleanDate).toLowerCase();
+          final selDays = (entry['selected_days'] as List)
+              .map((d) => d.toString().trim().toLowerCase())
+              .where((d) => d.isNotEmpty)
+              .toList();
+          if (targetWeekday.isNotEmpty && selDays.contains(targetWeekday)) {
+            matchesDate = true;
+          }
+        }
+        if (entryStatus == 'accepted' && matchesDate && recUid != null) {
+          final reqRole =
+              (entry['requester_role'] ?? '').toString().trim().toUpperCase();
+          final recRole =
+              (entry['recipient_role'] ?? '').toString().trim().toUpperCase();
+          if (reqRole == 'PROVIDER' || recRole == 'PROVIDER') {
+            result.isProviderSubstituted = true;
+            result.alternateProviderUserId = recUid;
+            result.alternateProviderName = entry['recipient_name']?.toString();
+            result.arrangementId = _asInt(entry['arrangement_id']);
+            result.alternateUserRole = 'PROVIDER';
+          } else {
+            result.hasAlternateRecipient = true;
+            result.isResidentSharedAway = true;
+            result.alternateRecipientUserId = recUid;
+            result.alternateRecipientName = entry['recipient_name']?.toString();
+            result.alternateDeliveryAddress = entry['delivery_address']?.toString();
+            result.arrangementId = _asInt(entry['arrangement_id']);
+            result.alternateUserRole = 'RESIDENT';
+          }
           break;
         }
       }
@@ -355,5 +393,47 @@ class AlternateAssignmentHelper {
     }
 
     return dates.toList();
+  }
+
+  /// Formats selected calendar dates (e.g. "20 Dec 2026" or "20, 23 and 24 Dec 2026").
+  static String formatCalendarDates(Iterable<String> rawDates) {
+    final parsed = <DateTime>[];
+    final seen = <String>{};
+    for (final raw in rawDates) {
+      final clean = raw.trim();
+      final iso = clean.length >= 10 ? clean.substring(0, 10) : clean;
+      if (iso.isEmpty || !seen.add(iso)) continue;
+      final dt = DateTime.tryParse(iso);
+      if (dt != null) {
+        parsed.add(DateTime(dt.year, dt.month, dt.day));
+      }
+    }
+    if (parsed.isEmpty) return '';
+    parsed.sort((a, b) => a.compareTo(b));
+    const months = [
+      'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+      'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+    ];
+
+    if (parsed.length == 1) {
+      final d = parsed.first;
+      return '${d.day} ${months[d.month - 1]} ${d.year}';
+    }
+
+    final first = parsed.first;
+    final allSameMonthYear = parsed.every(
+      (d) => d.year == first.year && d.month == first.month,
+    );
+    if (allSameMonthYear) {
+      final days = parsed.map((d) => d.day.toString()).toList();
+      final head = days.sublist(0, days.length - 1).join(', ');
+      return '$head and ${days.last} ${months[first.month - 1]} ${first.year}';
+    }
+
+    final formatted = parsed
+        .map((d) => '${d.day} ${months[d.month - 1]} ${d.year}')
+        .toList();
+    final head = formatted.sublist(0, formatted.length - 1).join(', ');
+    return '$head and ${formatted.last}';
   }
 }

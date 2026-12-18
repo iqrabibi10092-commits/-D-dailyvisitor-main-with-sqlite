@@ -11,6 +11,7 @@ import '../../services/api_service.dart';
 import '../../services/app_clock_service.dart';
 import '../../services/global.dart';
 import '../../services/map_search_service.dart';
+import '../../services/notification_sort_helper.dart';
 import '../../widgets/delivery_confirmation_card.dart';
 import '../../widgets/map_search_bar.dart';
 import '../../widgets/profile_avatar.dart';
@@ -177,14 +178,15 @@ class _ResidentNotificationsState extends State<ResidentNotifications> {
         throw Exception('Notifications were not returned by the server.');
       }
       if (!mounted) return;
+      final sorted = NotificationSortHelper.sortNewestFirst(
+        data.whereType<Map>().map(
+          (item) => Map<String, dynamic>.from(item),
+        ),
+      );
       setState(() {
         notifications
           ..clear()
-          ..addAll(
-            data.whereType<Map>().map(
-              (item) => Map<String, dynamic>.from(item),
-            ),
-          );
+          ..addAll(sorted);
         isLoading = false;
         errorMessage = null;
       });
@@ -428,14 +430,24 @@ class _ResidentNotificationsState extends State<ResidentNotifications> {
   /// Extracts structured fields from the notification dictionary and message string
   Map<String, String?> _parseAlternativeRequestDetails(Map<String, dynamic> notification) {
     String? serviceName = notification['service_name']?.toString();
-    String? senderName = notification['sender_name']?.toString() ??
+    String? senderName = notification['sharing_original_resident_name']?.toString() ??
+        notification['sender_name']?.toString() ??
         notification['proposed_provider_name']?.toString() ??
         notification['sender_user_name']?.toString();
     String? requestDate = notification['service_date']?.toString() ??
         notification['proposal_date']?.toString();
+    final formattedDates =
+        notification['sharing_formatted_dates']?.toString().trim();
+    final timeStr = (notification['sharing_time'] ?? notification['time_window'])
+        ?.toString()
+        .trim();
+    final receivingResidentName =
+        notification['sharing_receiving_resident_name']?.toString().trim();
     String? quantity = notification['quantity']?.toString();
     String? deliveryDays = notification['delivery_days']?.toString();
-    String? deliveryAddress = notification['delivery_address']?.toString();
+    String? deliveryAddress =
+        (notification['sharing_delivery_address'] ?? notification['delivery_address'])
+            ?.toString();
     String? notes = notification['notes']?.toString() ??
         notification['extra_details']?.toString();
 
@@ -503,9 +515,14 @@ class _ResidentNotificationsState extends State<ResidentNotifications> {
     }
 
     return {
-      'sender_name': senderName ?? 'Service Provider',
-      'service_name': serviceName ?? 'Alternative Service',
+      'sender_name': senderName,
+      'receiving_resident_name': receivingResidentName,
+      'service_name': serviceName,
       'request_date': requestDate,
+      'formatted_dates': (formattedDates != null && formattedDates.isNotEmpty)
+          ? formattedDates
+          : _formatCalendarDateFallback(requestDate),
+      'time': timeStr,
       'quantity': quantity,
       'delivery_days': deliveryDays,
       'delivery_address': deliveryAddress,
@@ -513,11 +530,25 @@ class _ResidentNotificationsState extends State<ResidentNotifications> {
     };
   }
 
+  String? _formatCalendarDateFallback(String? rawDate) {
+    if (rawDate == null || rawDate.trim().isEmpty) return null;
+    final clean = rawDate.trim();
+    final iso = clean.length >= 10 ? clean.substring(0, 10) : clean;
+    final dt = DateTime.tryParse(iso);
+    if (dt == null) return clean;
+    const months = [
+      'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+      'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+    ];
+    return '${dt.day} ${months[dt.month - 1]} ${dt.year}';
+  }
+
   Widget _buildDetailRow({
     required IconData icon,
     required String label,
     required String value,
     Color? iconColor,
+    bool highlightValue = false,
   }) {
     return Padding(
       padding: const EdgeInsets.only(bottom: 6.0),
@@ -527,7 +558,7 @@ class _ResidentNotificationsState extends State<ResidentNotifications> {
           Icon(icon, size: 16, color: iconColor ?? Colors.blue.shade700),
           const SizedBox(width: 8),
           SizedBox(
-            width: 105,
+            width: 120,
             child: Text(
               label,
               style: TextStyle(
@@ -540,10 +571,10 @@ class _ResidentNotificationsState extends State<ResidentNotifications> {
           Expanded(
             child: Text(
               value,
-              style: const TextStyle(
+              style: TextStyle(
                 fontSize: 13,
                 fontWeight: FontWeight.bold,
-                color: Colors.black87,
+                color: highlightValue ? Colors.blue.shade800 : Colors.black87,
               ),
             ),
           ),
@@ -552,15 +583,102 @@ class _ResidentNotificationsState extends State<ResidentNotifications> {
     );
   }
 
+  Widget _buildSharingResponseCard(Map<String, dynamic> notification, bool isRead) {
+    final details = _parseAlternativeRequestDetails(notification);
+    final recRes = (details['receiving_resident_name'] ?? '').trim();
+    final svcName = (details['service_name'] ?? '').trim();
+    final formattedDates = (details['formatted_dates'] ?? '').trim();
+    final createdAt = notification['created_at']?.toString().trim() ?? '';
+    final rawMsg = notification['message']?.toString().trim() ?? '';
+    final isAccepted = notification['sharing_action'] == 'accepted' ||
+        notification['type'] == 'accepted' ||
+        notification['notification_type'] == 'RequestAccepted';
+
+    final String summaryMsg;
+    if (rawMsg.isNotEmpty && !rawMsg.contains('Your friend ')) {
+      summaryMsg = rawMsg;
+    } else {
+      final recLabel = recRes.isNotEmpty ? recRes : 'Your neighbour';
+      final svcLabel = svcName.isNotEmpty ? svcName : 'service';
+      summaryMsg = isAccepted
+          ? '$recLabel has agreed to receive your $svcLabel delivery on the selected date(s).'
+          : '$recLabel has declined your request to receive your $svcLabel delivery on the selected date(s).';
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          summaryMsg,
+          style: const TextStyle(
+            fontSize: 14,
+            fontWeight: FontWeight.w600,
+            color: Colors.black87,
+          ),
+        ),
+        if (svcName.isNotEmpty || formattedDates.isNotEmpty || recRes.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: Colors.grey.shade200),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (recRes.isNotEmpty)
+                  _buildDetailRow(
+                    icon: Icons.person_outline,
+                    label: 'Shared With:',
+                    value: recRes,
+                    iconColor: Colors.blue.shade700,
+                  ),
+                if (svcName.isNotEmpty)
+                  _buildDetailRow(
+                    icon: Icons.inventory_2_outlined,
+                    label: 'Service:',
+                    value: svcName,
+                    iconColor: Colors.blue.shade700,
+                  ),
+                if (formattedDates.isNotEmpty)
+                  _buildDetailRow(
+                    icon: Icons.event_outlined,
+                    label: 'Shared Date(s):',
+                    value: formattedDates,
+                    iconColor: Colors.blue.shade700,
+                    highlightValue: true,
+                  ),
+              ],
+            ),
+          ),
+        ],
+        if (createdAt.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Icon(Icons.access_time, size: 13, color: Colors.grey.shade500),
+              const SizedBox(width: 4),
+              Text(
+                createdAt,
+                style: TextStyle(fontSize: 11, color: Colors.grey.shade600),
+              ),
+            ],
+          ),
+        ],
+      ],
+    );
+  }
+
   Widget _buildAlternativeServiceCard(Map<String, dynamic> notification, bool isRead) {
     final details = _parseAlternativeRequestDetails(notification);
-    final senderName = details['sender_name'] ?? 'Service Provider';
-    final serviceName = details['service_name'] ?? 'Alternative Service';
-    final requestDate = details['request_date'];
-    final quantity = details['quantity'];
-    final deliveryDays = details['delivery_days'];
-    final address = details['delivery_address'];
-    final notes = details['notes'];
+    final senderName = (details['sender_name'] ?? '').trim();
+    final serviceName = (details['service_name'] ?? '').trim();
+    final formattedDates = (details['formatted_dates'] ?? '').trim();
+    final timeStr = (details['time'] ?? '').trim();
+    final address = (details['delivery_address'] ?? '').trim();
+    final notes = (details['notes'] ?? '').trim();
     final createdAt = notification['created_at']?.toString() ?? '';
     final arrangementStatus =
         (notification['arrangement_status'] ?? '').toString().trim();
@@ -571,75 +689,94 @@ class _ResidentNotificationsState extends State<ResidentNotifications> {
         ? 'Declined'
         : arrangementStatus;
 
+    final rawMsg = notification['message']?.toString().trim() ?? '';
+    final String summaryMsg;
+    if (notification['sharing_kind'] == 'resident_sharing' && rawMsg.isNotEmpty) {
+      summaryMsg = rawMsg;
+    } else {
+      final origLabel = senderName.isNotEmpty ? senderName : 'A neighbour';
+      final svcLabel = serviceName.isNotEmpty ? serviceName : 'service';
+      summaryMsg =
+          '$origLabel has asked you to receive their $svcLabel delivery on the selected date(s).';
+    }
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         // Short readable message
         Text(
-          '$senderName shared a service request with you.',
+          summaryMsg,
           style: const TextStyle(
             fontSize: 14,
             fontWeight: FontWeight.w600,
             color: Colors.black87,
           ),
         ),
-        const SizedBox(height: 10),
-
-        // Structured details box
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-          decoration: BoxDecoration(
-            color: Colors.white,
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(color: Colors.grey.shade200),
+        if (senderName.isNotEmpty ||
+            serviceName.isNotEmpty ||
+            formattedDates.isNotEmpty ||
+            timeStr.isNotEmpty ||
+            address.isNotEmpty ||
+            notes.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          // Structured details box
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: Colors.grey.shade200),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (senderName.isNotEmpty)
+                  _buildDetailRow(
+                    icon: Icons.person_outline,
+                    label: 'Shared By:',
+                    value: senderName,
+                    iconColor: Colors.blue.shade700,
+                  ),
+                if (serviceName.isNotEmpty)
+                  _buildDetailRow(
+                    icon: Icons.inventory_2_outlined,
+                    label: 'Service:',
+                    value: serviceName,
+                    iconColor: Colors.blue.shade700,
+                  ),
+                if (formattedDates.isNotEmpty)
+                  _buildDetailRow(
+                    icon: Icons.event_outlined,
+                    label: 'Shared Date(s):',
+                    value: formattedDates,
+                    iconColor: Colors.blue.shade700,
+                    highlightValue: true,
+                  ),
+                if (timeStr.isNotEmpty)
+                  _buildDetailRow(
+                    icon: Icons.schedule_outlined,
+                    label: 'Time:',
+                    value: timeStr,
+                    iconColor: Colors.teal.shade700,
+                  ),
+                if (address.isNotEmpty)
+                  _buildDetailRow(
+                    icon: Icons.location_on_outlined,
+                    label: 'Delivery Location:',
+                    value: address,
+                    iconColor: Colors.red.shade700,
+                  ),
+                if (notes.isNotEmpty)
+                  _buildDetailRow(
+                    icon: Icons.notes_outlined,
+                    label: 'Notes:',
+                    value: notes,
+                    iconColor: Colors.teal.shade700,
+                  ),
+              ],
+            ),
           ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              _buildDetailRow(
-                icon: Icons.inventory_2_outlined,
-                label: 'Service:',
-                value: serviceName,
-                iconColor: Colors.blue.shade700,
-              ),
-              if (requestDate != null && requestDate.isNotEmpty)
-                _buildDetailRow(
-                  icon: Icons.event_outlined,
-                  label: 'Request Date:',
-                  value: requestDate,
-                  iconColor: Colors.blue.shade700,
-                ),
-              if (quantity != null && quantity.isNotEmpty)
-                _buildDetailRow(
-                  icon: Icons.format_list_numbered,
-                  label: 'Quantity:',
-                  value: quantity,
-                  iconColor: Colors.orange.shade700,
-                ),
-              if (deliveryDays != null && deliveryDays.isNotEmpty)
-                _buildDetailRow(
-                  icon: Icons.calendar_view_week_outlined,
-                  label: 'Delivery Days:',
-                  value: deliveryDays,
-                  iconColor: Colors.purple.shade700,
-                ),
-              if (address != null && address.isNotEmpty)
-                _buildDetailRow(
-                  icon: Icons.location_on_outlined,
-                  label: 'Delivery Address:',
-                  value: address,
-                  iconColor: Colors.red.shade700,
-                ),
-              if (notes != null && notes.isNotEmpty)
-                _buildDetailRow(
-                  icon: Icons.notes_outlined,
-                  label: "Sender's Notes:",
-                  value: notes,
-                  iconColor: Colors.teal.shade700,
-                ),
-            ],
-          ),
-        ),
+        ],
         const SizedBox(height: 8),
 
         // Notification timestamp
@@ -1350,6 +1487,11 @@ class _ResidentNotificationsState extends State<ResidentNotifications> {
                           title.toLowerCase().contains('alternative service request') ||
                           title.toLowerCase().contains('alternative proposed');
 
+                      final isSharingResponse =
+                          notification['sharing_kind'] == 'resident_sharing' &&
+                          (notification['sharing_action'] == 'accepted' ||
+                              notification['sharing_action'] == 'rejected');
+
                       final isFriendRequest = type == 'friend_request' ||
                           rawType == 'FriendRequest' ||
                           title.toLowerCase().contains('friend request');
@@ -1361,6 +1503,9 @@ class _ResidentNotificationsState extends State<ResidentNotifications> {
                       final isServiceNear = type == 'provider_near' ||
                           rawType == 'ProviderNear' ||
                           rawType == 'ServiceNear';
+
+                      final isServicePaused = type == 'service_paused' ||
+                          rawType == 'ServicePaused';
 
                       final isTermination = type == 'termination_requested' ||
                           type == 'termination_approved' ||
@@ -1395,7 +1540,7 @@ class _ResidentNotificationsState extends State<ResidentNotifications> {
                             color: Colors.transparent,
                             child: InkWell(
                               onTap: () {
-                                if (isServiceNear) {
+                                if (isServiceNear || isArrival || isServicePaused) {
                                   _openServiceNearDetails(notification);
                                 } else {
                                   markRead(notification);
@@ -1489,6 +1634,8 @@ class _ResidentNotificationsState extends State<ResidentNotifications> {
                                           )
                                         else if (isAlternativeRequest)
                                           _buildAlternativeServiceCard(notification, isRead)
+                                        else if (isSharingResponse)
+                                          _buildSharingResponseCard(notification, isRead)
                                         else if (isFriendRequest)
                                           _buildFriendRequestCard(notification, isRead)
                                         else if (isArrival)

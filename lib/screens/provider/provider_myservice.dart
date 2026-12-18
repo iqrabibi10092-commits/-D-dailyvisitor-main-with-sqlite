@@ -574,9 +574,6 @@ class _MyServicesState extends State<ProviderServices> {
                       (service) => buildInactiveServiceCard(service),
                     ),
 
-                  const SizedBox(height: 25),
-
-                  buildAddButton(),
                   const SizedBox(height: 20),
                 ],
               ),
@@ -1180,32 +1177,6 @@ class _MyServicesState extends State<ProviderServices> {
           );
         }),
       ],
-    );
-  }
-
-  // ============================================================
-  // ADD BUTTON
-  // ============================================================
-
-  Widget buildAddButton() {
-    return SizedBox(
-      width: double.infinity,
-      height: 48,
-      child: ElevatedButton.icon(
-        onPressed: openAddService,
-        icon: const Icon(Icons.add),
-        label: const Text(
-          "Add New Service",
-          style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-        ),
-        style: ElevatedButton.styleFrom(
-          backgroundColor: Colors.blue.shade700,
-          foregroundColor: Colors.white,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(10),
-          ),
-        ),
-      ),
     );
   }
 }

@@ -23,6 +23,7 @@ class ProviderVisitModel {
   final bool isOverdue;
   final bool isUpcoming;
   final bool isInProgress;
+  final bool isStopped;
   final bool isArrived;
   final bool isCompleted;
   final String? destinationAddress;
@@ -38,6 +39,13 @@ class ProviderVisitModel {
   final int? secondsRemaining;
   final String? confirmationDeadline;
   final String? disputeReason;
+  final bool isDelayed;
+  final int? delayMinutes;
+  final bool isSharedDelivery;
+  final String? originalResidentName;
+  final int? deliverToUserId;
+  final String? deliverToName;
+  final String? sharedNote;
 
   const ProviderVisitModel({
     required this.requestId,
@@ -67,6 +75,7 @@ class ProviderVisitModel {
     this.isOverdue = false,
     this.isUpcoming = false,
     this.isInProgress = false,
+    this.isStopped = false,
     this.isArrived = false,
     this.isCompleted = false,
     this.destinationAddress,
@@ -79,6 +88,13 @@ class ProviderVisitModel {
     this.secondsRemaining,
     this.confirmationDeadline,
     this.disputeReason,
+    this.isDelayed = false,
+    this.delayMinutes,
+    this.isSharedDelivery = false,
+    this.originalResidentName,
+    this.deliverToUserId,
+    this.deliverToName,
+    this.sharedNote,
   }) : visitorName = visitorName ?? clientName;
 
   String get areaCityDisplay {
@@ -127,6 +143,7 @@ class ProviderVisitModel {
     bool? isOverdue,
     bool? isUpcoming,
     bool? isInProgress,
+    bool? isStopped,
     bool? isArrived,
     bool? isCompleted,
     String? destinationAddress,
@@ -139,6 +156,8 @@ class ProviderVisitModel {
     int? secondsRemaining,
     String? confirmationDeadline,
     String? disputeReason,
+    bool? isDelayed,
+    int? delayMinutes,
   }) {
     return ProviderVisitModel(
       requestId: requestId ?? this.requestId,
@@ -165,6 +184,7 @@ class ProviderVisitModel {
       isOverdue: isOverdue ?? this.isOverdue,
       isUpcoming: isUpcoming ?? this.isUpcoming,
       isInProgress: isInProgress ?? this.isInProgress,
+      isStopped: isStopped ?? this.isStopped,
       isArrived: isArrived ?? this.isArrived,
       isCompleted: isCompleted ?? this.isCompleted,
       destinationAddress: destinationAddress ?? this.destinationAddress,
@@ -177,6 +197,8 @@ class ProviderVisitModel {
       secondsRemaining: secondsRemaining ?? this.secondsRemaining,
       confirmationDeadline: confirmationDeadline ?? this.confirmationDeadline,
       disputeReason: disputeReason ?? this.disputeReason,
+      isDelayed: isDelayed ?? this.isDelayed,
+      delayMinutes: delayMinutes ?? this.delayMinutes,
     );
   }
 
@@ -253,6 +275,7 @@ class ProviderVisitModel {
       isOverdue: json['is_overdue'] == true,
       isUpcoming: json['is_upcoming'] == true,
       isInProgress: json['is_in_progress'] == true || statusStr == 'In Progress',
+      isStopped: json['is_stopped'] == true || statusStr == 'Stopped',
       isArrived: isArrived,
       isCompleted: json['is_completed'] == true || statusStr == 'Completed',
       destinationAddress: json['destination_address']?.toString(),
@@ -276,6 +299,17 @@ class ProviderVisitModel {
           : int.tryParse(json['seconds_remaining']?.toString() ?? ''),
       confirmationDeadline: json['confirmation_deadline']?.toString(),
       disputeReason: json['dispute_reason']?.toString(),
+      isDelayed: json['is_delayed'] == true || json['is_delayed'] == 1,
+      delayMinutes: json['delay_minutes'] is int
+          ? json['delay_minutes'] as int
+          : int.tryParse(json['delay_minutes']?.toString() ?? ''),
+      isSharedDelivery: json['is_shared_delivery'] == true,
+      originalResidentName: json['original_resident_name']?.toString(),
+      deliverToUserId: json['deliver_to_user_id'] is int
+          ? json['deliver_to_user_id'] as int
+          : int.tryParse(json['deliver_to_user_id']?.toString() ?? ''),
+      deliverToName: json['deliver_to_name']?.toString(),
+      sharedNote: json['shared_note']?.toString(),
     );
   }
 }

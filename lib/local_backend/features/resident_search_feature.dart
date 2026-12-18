@@ -1,4 +1,4 @@
-﻿import 'package:sqlite3/sqlite3.dart';
+import 'package:sqlite3/sqlite3.dart';
 
 import '../api_router.dart';
 import '../helpers/app_helpers.dart';
@@ -390,10 +390,18 @@ class ResidentCatalogAndSearchHandler {
           ratee_user_id,
           COUNT(*) AS total_ratings,
           ROUND(AVG(CAST(stars AS REAL)), 1) AS average_rating,
-          MAX(CASE WHEN comment IS NOT NULL AND LENGTH(TRIM(comment)) > 0 THEN comment ELSE NULL END) AS sample_comment
-        FROM DeliveryRatings
-        WHERE ratee_user_id IN ($ph)
-        GROUP BY ratee_user_id;
+          (
+            SELECT dr2.comment
+            FROM DeliveryRatings dr2
+            WHERE dr2.ratee_user_id = dr.ratee_user_id
+              AND dr2.comment IS NOT NULL
+              AND LENGTH(TRIM(dr2.comment)) > 0
+            ORDER BY dr2.rating_id DESC
+            LIMIT 1
+          ) AS sample_comment
+        FROM DeliveryRatings dr
+        WHERE dr.ratee_user_id IN ($ph)
+        GROUP BY dr.ratee_user_id;
         ''',
         userIds,
       );

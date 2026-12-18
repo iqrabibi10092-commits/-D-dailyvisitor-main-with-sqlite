@@ -1,4 +1,4 @@
-﻿import 'dart:convert';
+import 'dart:convert';
 
 import 'package:sqlite3/sqlite3.dart';
 
@@ -171,7 +171,7 @@ class AttendanceService {
     );
     if (dup.isNotEmpty) return false;
 
-    final nowIso = DateTime.now().toUtc().toIso8601String();
+    final nowIso = AppClockHelper.getAppNowIso(db);
     db.execute(
       '''
       INSERT INTO Notifications (
@@ -403,6 +403,8 @@ class AttendanceService {
           sr.request_id, sr.resident_id, sr.provider_id, sr.sub_service_id,
           sr.start_date, sr.selected_days, sr.service_price, sr.price_unit,
           sr.status AS request_status,
+          substr(sr.from_time, 1, 5) AS sr_from_time,
+          substr(sr.to_time, 1, 5) AS sr_to_time,
           s.name AS subservice_name, s.service_name AS parent_service_name, s.unit AS subservice_unit,
           sp.unit_price, sp.user_id AS provider_user_id,
           u_prov.user_name AS provider_name, u_res.user_name AS resident_name
@@ -567,6 +569,40 @@ class AttendanceService {
 
       savedRow['seconds_remaining'] = ttl;
 
+      int? parseHhMmMin(dynamic raw) {
+        final s = (raw ?? '').toString().trim();
+        if (s.isEmpty) return null;
+        final parts = s.split(':');
+        if (parts.length < 2) return null;
+        final h = int.tryParse(parts[0]);
+        final m = int.tryParse(parts[1]);
+        if (h == null || m == null) return null;
+        return h * 60 + m;
+      }
+
+      final todayPktStr = AppClockHelper.getAppDateStr(txDb);
+      final appTimePkt = AppClockHelper.getAppTimeString(txDb);
+      final windowEndMin = parseHhMmMin(
+        parsed['availability_end_time'] ?? srRow['sr_to_time'] ?? parsed['availability_start_time'] ?? srRow['sr_from_time'],
+      );
+      var delayMinutes = 0;
+      if (dateStr.compareTo(todayPktStr) < 0) {
+        delayMinutes = 1440;
+      } else if (dateStr == todayPktStr && windowEndMin != null) {
+        final nowMin = parseHhMmMin(appTimePkt);
+        if (nowMin != null && nowMin > windowEndMin) {
+          delayMinutes = nowMin - windowEndMin;
+        }
+      }
+      final isDelayed = delayMinutes > 0;
+      savedRow['is_delayed'] = isDelayed;
+      savedRow['delay_minutes'] = delayMinutes;
+
+      final holdPenaltyCount = (parsed['pending_hold_penalty_count'] as num?)?.toInt();
+      if (holdPenaltyCount != null && holdPenaltyCount >= 2) {
+        parsed.remove('pending_hold_penalty_count');
+      }
+
       visitStatuses[dateStr] = {
         ...(existingVisitEntry ?? {}),
         'status': 'Completed',
@@ -574,6 +610,8 @@ class AttendanceService {
         'provider_confirmed': true,
         'provider_confirmed_at': nowUtcIso,
         'confirmation_deadline': deadlineIso,
+        'is_delayed': isDelayed,
+        'delay_minutes': delayMinutes,
         'reason': reason,
         'actual_provider_id': provUserId,
         'updated_at': nowUtcIso,
@@ -585,6 +623,76 @@ class AttendanceService {
         'UPDATE ServiceRequests SET selected_days = ? WHERE request_id = ?;',
         [jsonEncode(parsed), reqId],
       );
+
+      if (isDelayed) {
+        final existingProvAuto = txDb.select(
+          '''
+          SELECT rating_id FROM DeliveryRatings
+          WHERE attendance_id = ? AND rater_user_id = ?
+          LIMIT 1;
+          ''',
+          [savedRow['attendance_id'], srRow['resident_id']],
+        );
+        if (existingProvAuto.isEmpty &&
+            srRow['resident_id'] != savedRow['provider_user_id']) {
+          final autoStars = delayMinutes > 60 ? 2 : 3;
+          final autoComment =
+              'Auto-feedback: Delivery was delayed by $delayMinutes min(s).';
+          txDb.execute(
+            '''
+            INSERT INTO DeliveryRatings (
+              attendance_id, request_id, rater_user_id, ratee_user_id,
+              rater_role, stars, comment, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, 'RESIDENT', ?, ?, ?, ?);
+            ''',
+            [
+              savedRow['attendance_id'],
+              reqId,
+              srRow['resident_id'],
+              savedRow['provider_user_id'],
+              autoStars,
+              autoComment,
+              nowUtcIso,
+              nowUtcIso,
+            ],
+          );
+        }
+      }
+
+      if (holdPenaltyCount != null && holdPenaltyCount >= 2) {
+        final existingResAuto = txDb.select(
+          '''
+          SELECT rating_id FROM DeliveryRatings
+          WHERE attendance_id = ? AND rater_user_id = ?
+          LIMIT 1;
+          ''',
+          [savedRow['attendance_id'], savedRow['provider_user_id']],
+        );
+        if (existingResAuto.isEmpty &&
+            savedRow['provider_user_id'] != srRow['resident_id']) {
+          final holdStars = holdPenaltyCount >= 4 ? 1 : 2;
+          final holdComment =
+              'Auto-feedback: Resident frequently held/stopped deliveries ($holdPenaltyCount time(s)).';
+          txDb.execute(
+            '''
+            INSERT INTO DeliveryRatings (
+              attendance_id, request_id, rater_user_id, ratee_user_id,
+              rater_role, stars, comment, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, 'PROVIDER', ?, ?, ?, ?);
+            ''',
+            [
+              savedRow['attendance_id'],
+              reqId,
+              savedRow['provider_user_id'],
+              srRow['resident_id'],
+              holdStars,
+              holdComment,
+              nowUtcIso,
+              nowUtcIso,
+            ],
+          );
+        }
+      }
 
       final altCompInfo = AlternateAssignmentHelper.resolveAlternateAssignmentForDate(
         parsed,
@@ -759,6 +867,41 @@ class AttendanceService {
       int? paymentId;
       if (delivered) {
         paymentId = syncBillablePaymentInTransaction(txDb, srRow, dateStr);
+        final wasDelayed = prevV['is_delayed'] == true;
+        final delayMins = (prevV['delay_minutes'] as num?)?.toInt() ?? 0;
+        if (wasDelayed) {
+          final existingRating = txDb.select(
+            '''
+            SELECT rating_id FROM DeliveryRatings
+            WHERE attendance_id = ? AND rater_user_id = ?
+            LIMIT 1;
+            ''',
+            [currentAtt['attendance_id'], srRow['resident_id']],
+          );
+          if (existingRating.isEmpty) {
+            final autoStars = delayMins > 60 ? 2 : 3;
+            final autoComment =
+                'Auto-feedback: Delivery was delayed${delayMins > 0 ? ' by $delayMins min(s)' : ''}.';
+            txDb.execute(
+              '''
+              INSERT INTO DeliveryRatings (
+                attendance_id, request_id, rater_user_id, ratee_user_id,
+                rater_role, stars, comment, created_at, updated_at
+              ) VALUES (?, ?, ?, ?, 'RESIDENT', ?, ?, ?, ?);
+              ''',
+              [
+                currentAtt['attendance_id'],
+                reqId,
+                srRow['resident_id'],
+                currentAtt['provider_user_id'],
+                autoStars,
+                autoComment,
+                nowIso,
+                nowIso,
+              ],
+            );
+          }
+        }
       }
 
       final serviceDisplay =

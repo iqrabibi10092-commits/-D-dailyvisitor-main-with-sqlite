@@ -22,14 +22,25 @@ class CustomerAddressModel {
   });
 
   factory CustomerAddressModel.fromJson(Map<String, dynamic> json) {
+    final houseName = (json['house_name'] ?? json['title'])?.toString();
+    final area = json['area']?.toString();
+    final city = json['city']?.toString();
+    final province = json['province']?.toString();
+    final rawFormatted = json['formatted_address']?.toString().trim();
+    final computedFormatted = (rawFormatted != null && rawFormatted.isNotEmpty)
+        ? rawFormatted
+        : [houseName, area, city, province]
+            .map((p) => (p ?? '').trim())
+            .where((p) => p.isNotEmpty && p != 'Not available')
+            .join(', ');
     return CustomerAddressModel(
       addressId: json['address_id'] is int
           ? json['address_id'] as int
           : int.tryParse(json['address_id']?.toString() ?? ''),
-      houseName: json['house_name']?.toString(),
-      area: json['area']?.toString(),
-      city: json['city']?.toString(),
-      province: json['province']?.toString(),
+      houseName: houseName,
+      area: area,
+      city: city,
+      province: province,
       latitude: json['latitude'] != null
           ? (json['latitude'] as num).toDouble()
           : null,
@@ -38,7 +49,7 @@ class CustomerAddressModel {
           : null,
       locationType: json['location_type']?.toString() ?? 'Home',
       formattedAddress:
-          json['formatted_address']?.toString() ?? 'Address not available',
+          computedFormatted.isNotEmpty ? computedFormatted : 'Address not available',
     );
   }
 }

@@ -10,6 +10,8 @@ class ProviderVisitCard extends StatelessWidget {
   final ProviderVisitModel visit;
   final VoidCallback? onTap;
   final VoidCallback? onStartVisit;
+  final VoidCallback? onStop;
+  final VoidCallback? onResume;
   final VoidCallback? onUnable;
   final VoidCallback? onArrived;
   final VoidCallback? onComplete;
@@ -25,6 +27,8 @@ class ProviderVisitCard extends StatelessWidget {
     required this.visit,
     this.onTap,
     this.onStartVisit,
+    this.onStop,
+    this.onResume,
     this.onUnable,
     this.onArrived,
     this.onComplete,
@@ -167,8 +171,69 @@ class ProviderVisitCard extends StatelessWidget {
                       ),
                     ),
                   ],
+                  if (visit.shift != null && visit.shift!.isNotEmpty) ...[
+                    const SizedBox(width: 6),
+                    Text(
+                      '• ${visit.shift}',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        color: Colors.grey.shade600,
+                      ),
+                    ),
+                  ],
                 ],
               ),
+
+              if (visit.isSharedDelivery &&
+                  (visit.deliverToName ?? '').trim().isNotEmpty) ...[
+                const SizedBox(height: 6),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 6,
+                  ),
+                  decoration: BoxDecoration(
+                    color: Colors.teal.shade50,
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(color: Colors.teal.shade200),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Original resident: ${visit.originalResidentName ?? visit.clientName}',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          color: Colors.teal.shade900,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        'Deliver to: ${visit.deliverToName}',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                          color: Colors.teal.shade900,
+                        ),
+                      ),
+                      if (visit.sharedNote != null &&
+                          visit.sharedNote!.trim().isNotEmpty) ...[
+                        const SizedBox(height: 2),
+                        Text(
+                          'Note: ${visit.sharedNote}',
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: Colors.teal.shade800,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ],
 
               const SizedBox(height: 6),
 
@@ -209,7 +274,11 @@ class ProviderVisitCard extends StatelessWidget {
                   ),
                   const SizedBox(width: 4),
                   Text(
-                    visit.time,
+                    (visit.toTime != null &&
+                            visit.toTime!.isNotEmpty &&
+                            visit.toTime != visit.time)
+                        ? '${visit.time} - ${visit.toTime}'
+                        : visit.time,
                     style: const TextStyle(
                       fontSize: 12,
                       fontWeight: FontWeight.bold,
@@ -384,6 +453,30 @@ class ProviderVisitCard extends StatelessWidget {
                         ),
                       ),
 
+                    // Delayed badge
+                    if (visit.isDelayed)
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 1.5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.red.shade50,
+                          borderRadius: BorderRadius.circular(4),
+                          border: Border.all(color: Colors.red.shade200),
+                        ),
+                        child: Text(
+                          (visit.delayMinutes != null && visit.delayMinutes! > 0)
+                              ? 'Delayed (+${visit.delayMinutes}m)'
+                              : 'Delayed',
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.bold,
+                            color: Colors.red.shade800,
+                          ),
+                        ),
+                      ),
+
                     // Resident note preview
                     if (visit.residentMessage != null &&
                         visit.residentMessage!.isNotEmpty)
@@ -432,10 +525,14 @@ class ProviderVisitCard extends StatelessWidget {
                 Text(
                   visit.disputeReason != null && visit.disputeReason!.isNotEmpty
                       ? 'Dispute reason: ${visit.disputeReason}'
-                      : 'Unable reason: ${visit.reason}',
+                      : (visit.status == 'Stopped'
+                          ? 'Stopped reason: ${visit.reason}'
+                          : 'Unable reason: ${visit.reason}'),
                   style: TextStyle(
                     fontSize: 11,
-                    color: Colors.red.shade700,
+                    color: visit.status == 'Stopped'
+                        ? Colors.orange.shade800
+                        : Colors.red.shade700,
                     fontWeight: FontWeight.w500,
                   ),
                 ),
@@ -495,6 +592,7 @@ class ProviderVisitCard extends StatelessWidget {
     final color = switch (effectiveLabel) {
       'Completed' => Colors.green,
       'In Progress' => Colors.blue,
+      'Stopped' => Colors.orange.shade800,
       'Arrived' => Colors.indigo,
       'Unable' => Colors.red,
       'Alternative Assigned' => Colors.deepOrange,
@@ -636,26 +734,49 @@ class ProviderVisitCard extends StatelessWidget {
       return Row(
         children: [
           Expanded(
+            flex: 3,
             child: ElevatedButton.icon(
               onPressed: onArrived,
-              icon: const Icon(Icons.near_me, size: 16),
+              icon: const Icon(Icons.near_me, size: 15),
               style: ElevatedButton.styleFrom(
                 backgroundColor: Colors.indigo,
                 foregroundColor: Colors.white,
                 minimumSize: const Size.fromHeight(36),
-                padding: EdgeInsets.zero,
+                padding: const EdgeInsets.symmetric(horizontal: 6),
                 shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(8),
                 ),
               ),
               label: const Text(
                 "I Am Arrived",
-                style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold),
+                style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
               ),
             ),
           ),
-          const SizedBox(width: 8),
+          const SizedBox(width: 6),
           Expanded(
+            flex: 2,
+            child: ElevatedButton.icon(
+              onPressed: onStop,
+              icon: const Icon(Icons.pause_circle_outline, size: 15),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.orange.shade700,
+                foregroundColor: Colors.white,
+                minimumSize: const Size.fromHeight(36),
+                padding: const EdgeInsets.symmetric(horizontal: 4),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(8),
+                ),
+              ),
+              label: const Text(
+                'Stop',
+                style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
+              ),
+            ),
+          ),
+          const SizedBox(width: 6),
+          Expanded(
+            flex: 2,
             child: ElevatedButton(
               onPressed: onUnable,
               style: ElevatedButton.styleFrom(
@@ -669,7 +790,54 @@ class ProviderVisitCard extends StatelessWidget {
               ),
               child: const Text(
                 'Unable',
-                style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold),
+                style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
+              ),
+            ),
+          ),
+        ],
+      );
+    }
+
+    if (visit.status == 'Stopped') {
+      return Row(
+        children: [
+          Expanded(
+            flex: 3,
+            child: ElevatedButton.icon(
+              onPressed: onResume,
+              icon: const Icon(Icons.play_arrow_rounded, size: 17),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.blue.shade700,
+                foregroundColor: Colors.white,
+                minimumSize: const Size.fromHeight(36),
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(8),
+                ),
+              ),
+              label: const Text(
+                'Resume Delivery',
+                style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            flex: 2,
+            child: ElevatedButton(
+              onPressed: onUnable,
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.red,
+                foregroundColor: Colors.white,
+                minimumSize: const Size.fromHeight(36),
+                padding: EdgeInsets.zero,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(8),
+                ),
+              ),
+              child: const Text(
+                'Unable',
+                style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
               ),
             ),
           ),

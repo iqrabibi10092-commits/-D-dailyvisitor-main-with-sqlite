@@ -80,6 +80,7 @@ class _ResidentShareServiceDialogState
   final TextEditingController _notesController = TextEditingController();
   String _selectedShift = 'Morning';
   DateTime _selectedDate = AppClockService.instance.now;
+  final List<DateTime> _selectedDates = <DateTime>[];
 
   bool _isSubmitting = false;
   String? _submitError;
@@ -96,6 +97,7 @@ class _ResidentShareServiceDialogState
   @override
   void initState() {
     super.initState();
+    _selectedDates.add(DateTime(_selectedDate.year, _selectedDate.month, _selectedDate.day));
     _friendOptions = _buildUniqueFriendsList();
     _selectedFriendId = _toInt(widget.initialFriend['user_id']) ??
         (_friendOptions.isNotEmpty
@@ -247,10 +249,15 @@ class _ResidentShareServiceDialogState
       final rawList = (res is Map && res['services'] is List)
           ? res['services'] as List
           : <dynamic>[];
-      final parsedServices = rawList
-          .whereType<Map>()
-          .map((e) => Map<String, dynamic>.from(e))
-          .toList();
+      final seenReqIds = <int>{};
+      final parsedServices = <Map<String, dynamic>>[];
+      for (final item in rawList.whereType<Map>()) {
+        final m = Map<String, dynamic>.from(item);
+        final reqId = _toInt(m['request_id']);
+        if (reqId != null && seenReqIds.add(reqId)) {
+          parsedServices.add(m);
+        }
+      }
 
       setState(() {
         _services = parsedServices;
@@ -340,7 +347,7 @@ class _ResidentShareServiceDialogState
     return '${months[dt.month - 1]} ${dt.day}, ${dt.year}';
   }
 
-  Future<void> _pickDate() async {
+  Future<void> _pickDate({bool addMode = false}) async {
     final now = AppClockService.instance.now;
     final picked = await showDatePicker(
       context: context,
@@ -349,8 +356,18 @@ class _ResidentShareServiceDialogState
       lastDate: DateTime(now.year + 1),
     );
     if (picked != null && mounted) {
+      final normalized = DateTime(picked.year, picked.month, picked.day);
+      final iso = _formatDateIso(normalized);
       setState(() {
-        _selectedDate = picked;
+        if (!addMode) {
+          _selectedDates
+            ..clear()
+            ..add(normalized);
+        } else if (!_selectedDates.any((d) => _formatDateIso(d) == iso)) {
+          _selectedDates.add(normalized);
+          _selectedDates.sort((a, b) => a.compareTo(b));
+        }
+        _selectedDate = _selectedDates.first;
       });
     }
   }
@@ -406,6 +423,12 @@ class _ResidentShareServiceDialogState
       _submitError = null;
     });
 
+    final isoDates = (_selectedDates.isNotEmpty ? _selectedDates : <DateTime>[_selectedDate])
+        .map(_formatDateIso)
+        .toSet()
+        .toList()
+      ..sort();
+
     try {
       final response = await _post(
         '/api/friends/share-service',
@@ -414,9 +437,10 @@ class _ResidentShareServiceDialogState
           'friend_user_id': _selectedFriendId,
           'delivery_address': _friendAddress.trim(),
           'selected_days': orderedSelectedDays,
+          'selected_dates': isoDates,
           'quantity': qtyText,
           'shift_title': _selectedShift,
-          'service_date': _formatDateIso(_selectedDate),
+          'service_date': isoDates.first,
           'instructions': _notesController.text.trim(),
         },
       );
@@ -693,32 +717,117 @@ class _ResidentShareServiceDialogState
               ),
               const SizedBox(height: 10),
               InkWell(
-                onTap: _isSubmitting ? null : _pickDate,
+                onTap: _isSubmitting ? null : () => _pickDate(addMode: false),
                 borderRadius: BorderRadius.circular(12),
                 child: InputDecorator(
                   decoration: _inputDecoration(
-                    label: 'Start / Service Date',
+                    label: 'Selected Calendar Date(s)',
                     icon: Icons.calendar_today_outlined,
                   ),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
-                        _formatDateReadable(_selectedDate),
-                        style: const TextStyle(
-                          fontSize: 14,
-                          fontWeight: FontWeight.w500,
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text(
+                            _formatDateReadable(_selectedDate),
+                            style: const TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              TextButton.icon(
+                                onPressed: _isSubmitting
+                                    ? null
+                                    : () => _pickDate(addMode: true),
+                                icon: const Icon(Icons.add, size: 16),
+                                label: const Text('Add Date'),
+                                style: TextButton.styleFrom(
+                                  foregroundColor: const Color(0xFF00796B),
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 8, vertical: 2),
+                                  minimumSize: Size.zero,
+                                  tapTargetSize:
+                                      MaterialTapTargetSize.shrinkWrap,
+                                ),
+                              ),
+                              const SizedBox(width: 4),
+                              const Icon(
+                                Icons.edit_calendar_outlined,
+                                size: 18,
+                                color: Color(0xFF00796B),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                      if (_selectedDates.length > 1) ...[
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          children: _selectedDates.map((d) {
+                            return Chip(
+                              label: Text(
+                                _formatDateReadable(d),
+                                style: const TextStyle(fontSize: 12),
+                              ),
+                              deleteIcon: const Icon(Icons.close, size: 15),
+                              onDeleted: _isSubmitting
+                                  ? null
+                                  : () {
+                                      setState(() {
+                                        _selectedDates.remove(d);
+                                        if (_selectedDates.isNotEmpty) {
+                                          _selectedDate = _selectedDates.first;
+                                        }
+                                      });
+                                    },
+                            );
+                          }).toList(),
                         ),
-                      ),
-                      const Icon(
-                        Icons.edit_calendar_outlined,
-                        size: 18,
-                        color: Color(0xFF00796B),
-                      ),
+                      ],
                     ],
                   ),
                 ),
               ),
+              const SizedBox(height: 6),
+              Text(
+                'Sharing applies only to the selected calendar date(s) and does not repeat weekly.',
+                style: TextStyle(
+                  fontSize: 11.5,
+                  color: Colors.teal.shade800,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+              if (_selectedService != null &&
+                  (_selectedService!['provider_name'] ?? '')
+                      .toString()
+                      .trim()
+                      .isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFF0FDFA),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: Colors.teal.shade100),
+                  ),
+                  child: Text(
+                    'Provider: ${_selectedService!['provider_name']} • ${_selectedService!['service_name'] ?? 'Service'}',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: Colors.teal.shade900,
+                    ),
+                  ),
+                ),
+              ],
               const SizedBox(height: 10),
               TextField(
                 controller: _notesController,

@@ -10,6 +10,8 @@ import '../common/profile_screen.dart';
 import '../../widgets/app_clock_chip.dart';
 import '../../widgets/delivery_confirmation_card.dart';
 import '../../widgets/profile_avatar.dart';
+import '../../widgets/rating_dialog.dart';
+import '../../widgets/text_input_dialog.dart';
 import 'resident_calendar_payment.dart';
 import 'resident_location.dart';
 import 'resident_notifications.dart';
@@ -74,6 +76,70 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
     loadUnreadNotificationCount();
     loadPendingConfirmations();
     setState(() {});
+  }
+
+  final Set<int> _holdingRequestIds = <int>{};
+
+  Future<void> _toggleTodayVisitHold(Map<String, dynamic> sub) async {
+    final residentId = currentUser?.userId;
+    final reqId = int.tryParse((sub['request_id'] ?? '').toString());
+    if (residentId == null || reqId == null) return;
+
+    final isStopped =
+        (sub['today_visit_status']?.toString().trim().toLowerCase() == 'stopped');
+    final now = AppClockService.instance.now;
+    final todayStr =
+        '${now.year.toString().padLeft(4, '0')}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
+
+    String? reason;
+    if (!isStopped) {
+      reason = await TextInputDialog.show(
+        context: context,
+        title: "Hold / Stop Today's Delivery",
+        description:
+            'Let your provider know you are away for a few hours so they can serve other customers meanwhile.',
+        hintText: 'e.g., Out for 2 hours, back by 10 AM',
+        confirmText: 'Stop Delivery',
+        confirmColor: Colors.orange,
+        maxLines: 3,
+      );
+      if (reason == null || reason.trim().isEmpty) return;
+    }
+
+    setState(() => _holdingRequestIds.add(reqId));
+    try {
+      final poster = widget.apiPost ??
+          (e, {body, headers}) => ApiService.post(e, body: body, headers: headers);
+      final nextStatus = isStopped ? 'Pending' : 'Stopped';
+      await poster(
+        '/api/visits/requests/$reqId/dates/$todayStr/status',
+        body: {
+          'resident_user_id': residentId,
+          'initiated_by': 'RESIDENT',
+          'status': nextStatus,
+          if (reason != null) 'reason': reason.trim(),
+        },
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            isStopped
+                ? "Today's delivery resumed. Provider has been notified."
+                : "Today's delivery stopped temporarily. Provider has been notified.",
+          ),
+        ),
+      );
+      await loadResidentServices();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not update delivery hold: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _holdingRequestIds.remove(reqId));
+    }
   }
 
   Future<void> loadPendingConfirmations() async {
@@ -584,8 +650,9 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
               const SizedBox(height: 22),
 
               // ======================================================
-              // LOCATION SECTION (CHANGE LOCATION)
+              // LOCATION SECTION & NOTIFICATION CARD (Hidden as requested)
               // ======================================================
+              /*
               if (!hasSavedLocation)
                 Card(
                   color: Colors.amber.shade50,
@@ -686,10 +753,6 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
                             ],
                           ),
                         ),
-                        TextButton(
-                          onPressed: openLocation,
-                          child: const Text('Change My Location'),
-                        ),
                       ],
                     ),
                   ),
@@ -724,6 +787,7 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
                   ],
                 ),
               ),
+              */
             ],
           ),
         ),
@@ -1413,12 +1477,16 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
                         final exQty = (ex['quantity'] ?? '').toString().trim();
 
                         String extraDaysStr = '';
-                        final rawDates = ex['selected_dates'];
+                        final rawDates = (ex['all_selected_dates'] is List &&
+                                (ex['all_selected_dates'] as List).isNotEmpty)
+                            ? ex['all_selected_dates']
+                            : ex['selected_dates'];
                         if (rawDates is List && rawDates.isNotEmpty) {
                           final daysSet = <String>{};
                           for (final d in rawDates) {
                             try {
-                              final dt = DateTime.parse(d.toString().split('T').first.trim());
+                              final dateStr = (d is Map ? d['date'] : d).toString().split('T').first.trim();
+                              final dt = DateTime.parse(dateStr);
                               daysSet.add(ServiceScheduleHelper.dayNames[dt.weekday - 1]);
                             } catch (_) {}
                           }
@@ -1699,6 +1767,40 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
     final timeWindow = (item['time_window'] ?? '').toString().trim();
     final quantity = (item['quantity'] ?? '').toString().trim();
     final isExtra = item['is_extra'] == true;
+    final serviceData = item['service_data'] as Map<String, dynamic>?;
+    final isShared = item['is_shared_service'] == true ||
+        serviceData?['is_shared_service'] == true ||
+        serviceData?['request_kind']?.toString().toLowerCase() == 'shared';
+    final sharedByName = (item['shared_by_name'] ??
+            serviceData?['shared_by_name'] ??
+            '')
+        .toString()
+        .trim();
+    final todayVisitStatus = (serviceData?['today_visit_status'] ?? '')
+        .toString()
+        .trim()
+        .toLowerCase();
+    final isTodayStopped = !isExtra && !isShared && todayVisitStatus == 'stopped';
+    final stopReason = (serviceData?['today_visit_reason'] ?? '')
+        .toString()
+        .trim();
+    final isTodayDelayed = serviceData?['today_is_delayed'] == true;
+    final todayDelayMinutes = int.tryParse(
+      (serviceData?['today_delay_minutes'] ?? '').toString(),
+    );
+    final todayAttId = int.tryParse(
+      (serviceData?['today_attendance_id'] ?? '').toString(),
+    );
+    final todayAttStatus =
+        (serviceData?['today_attendance_status'] ?? '').toString().trim();
+    final todayMyRating = serviceData?['today_my_rating'] is Map
+        ? Map<String, dynamic>.from(serviceData!['today_my_rating'] as Map)
+        : null;
+    final canRateToday = !isExtra &&
+        todayAttId != null &&
+        (todayAttStatus == 'Awaiting Resident' ||
+            todayAttStatus == 'Confirmed' ||
+            todayAttStatus == 'Auto-confirmed');
     final themeColor = ServiceScheduleHelper.getServiceColor(serviceName);
     final iconData = ServiceScheduleHelper.getServiceIcon(serviceName);
     final displayName = subserviceName.isNotEmpty ? subserviceName : serviceName;
@@ -1839,22 +1941,83 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
                           ),
                           const SizedBox(width: 4),
                         ],
-                        Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                          decoration: BoxDecoration(
-                            color: statusBgColor,
-                            borderRadius: BorderRadius.circular(6),
-                            border: Border.all(color: statusBorderColor),
-                          ),
-                          child: Text(
-                            statusText,
-                            style: TextStyle(
-                              fontSize: 10.5,
-                              fontWeight: FontWeight.bold,
-                              color: statusTextColor,
+                        if (isShared) ...[
+                          const SizedBox(width: 6),
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: Colors.teal.shade50,
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(color: Colors.teal.shade200),
+                            ),
+                            child: Text(
+                              sharedByName.isNotEmpty
+                                  ? 'Friend: $sharedByName'
+                                  : 'Shared',
+                              style: TextStyle(
+                                fontSize: 10,
+                                fontWeight: FontWeight.bold,
+                                color: Colors.teal.shade800,
+                              ),
                             ),
                           ),
-                        ),
+                          const SizedBox(width: 4),
+                        ],
+                        if (isTodayDelayed) ...[
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: Colors.red.shade50,
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(color: Colors.red.shade200),
+                            ),
+                            child: Text(
+                              (todayDelayMinutes != null && todayDelayMinutes > 0)
+                                  ? 'Delayed (+${todayDelayMinutes}m)'
+                                  : 'Delayed',
+                              style: TextStyle(
+                                fontSize: 10,
+                                fontWeight: FontWeight.bold,
+                                color: Colors.red.shade800,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                        ],
+                        if (isTodayStopped)
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: Colors.orange.shade50,
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(color: Colors.orange.shade300),
+                            ),
+                            child: Text(
+                              'Stopped',
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.bold,
+                                color: Colors.orange.shade900,
+                              ),
+                            ),
+                          )
+                        else
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: statusBgColor,
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(color: statusBorderColor),
+                            ),
+                            child: Text(
+                              statusText,
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.bold,
+                                color: statusTextColor,
+                              ),
+                            ),
+                          ),
                       ],
                     ),
                     const SizedBox(height: 3),
@@ -1966,6 +2129,126 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
                             ),
                           ),
                         ],
+                      ),
+                    ],
+                    if (isShared) ...[
+                      const SizedBox(height: 5),
+                      Text(
+                        sharedByName.isNotEmpty
+                            ? 'Receiving for friend $sharedByName • Delivered by $providerName'
+                            : 'Receiving shared delivery • Delivered by $providerName',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          color: Colors.teal.shade800,
+                        ),
+                      ),
+                    ],
+                    if (canRateToday) ...[
+                      const SizedBox(height: 8),
+                      SizedBox(
+                        width: double.infinity,
+                        child: OutlinedButton.icon(
+                          onPressed: () async {
+                            final saved = await showRatingDialog(
+                              context,
+                              attendanceId: todayAttId,
+                              targetName: providerName,
+                              targetRoleLabel: 'Provider',
+                              existingRating: todayMyRating,
+                            );
+                            if (saved != null) {
+                              await loadResidentServices();
+                            }
+                          },
+                          icon: Icon(
+                            todayMyRating != null
+                                ? Icons.star_rounded
+                                : Icons.star_outline_rounded,
+                            size: 16,
+                            color: Colors.amber.shade700,
+                          ),
+                          label: Text(
+                            todayMyRating != null
+                                ? 'Update Rating (${todayMyRating['stars']}★)'
+                                : 'Rate Provider',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.bold,
+                              color: Colors.amber.shade900,
+                            ),
+                          ),
+                          style: OutlinedButton.styleFrom(
+                            side: BorderSide(color: Colors.amber.shade300),
+                            padding: const EdgeInsets.symmetric(vertical: 7),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                    if (!isExtra && !isShared && serviceData != null && serviceData['request_id'] != null) ...[
+                      const SizedBox(height: 8),
+                      if (isTodayStopped && stopReason.isNotEmpty) ...[
+                        Text(
+                          'Stopped reason: $stopReason',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: Colors.orange.shade800,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                      ],
+                      Builder(
+                        builder: (context) {
+                          final reqId = int.tryParse(serviceData['request_id'].toString());
+                          final isBusy = reqId != null && _holdingRequestIds.contains(reqId);
+                          return SizedBox(
+                            width: double.infinity,
+                            child: OutlinedButton.icon(
+                              onPressed: isBusy ? null : () => _toggleTodayVisitHold(serviceData),
+                              icon: isBusy
+                                  ? const SizedBox(
+                                      width: 14,
+                                      height: 14,
+                                      child: CircularProgressIndicator(strokeWidth: 2),
+                                    )
+                                  : Icon(
+                                      isTodayStopped
+                                          ? Icons.play_arrow_rounded
+                                          : Icons.pause_circle_outline,
+                                      size: 16,
+                                    ),
+                              label: Text(
+                                isBusy
+                                    ? 'Updating...'
+                                    : (isTodayStopped
+                                        ? "Resume Today's Delivery"
+                                        : "Hold / Stop Today's Delivery"),
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor: isTodayStopped
+                                    ? Colors.blue.shade700
+                                    : Colors.orange.shade800,
+                                side: BorderSide(
+                                  color: isTodayStopped
+                                      ? Colors.blue.shade300
+                                      : Colors.orange.shade300,
+                                ),
+                                padding: const EdgeInsets.symmetric(vertical: 7),
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                              ),
+                            ),
+                          );
+                        },
                       ),
                     ],
                   ],

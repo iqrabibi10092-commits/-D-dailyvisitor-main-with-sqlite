@@ -129,6 +129,7 @@ class _AlternativeServiceScreenState extends State<AlternativeServiceScreen>
       final res = await getter(
         '/api/friends/accepted',
         queryParameters: {
+          'user_id': userId.toString(),
           'role': widget.role,
           if (widget.serviceName != null && widget.serviceName!.isNotEmpty)
             'service_name': widget.serviceName!,

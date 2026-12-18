@@ -1,4 +1,4 @@
-﻿import 'dart:convert';
+import 'dart:convert';
 
 import 'package:sqlite3/sqlite3.dart';
 
@@ -22,12 +22,25 @@ class ResidentMyServicesHandler {
   static LocalResponse getResidentServices(
     Database db, {
     int? paramResidentId,
+    int? authUserId,
     required Map<String, String> query,
   }) {
     AttendanceService.processExpiredConfirmations(db);
 
     final residentId = paramResidentId ?? int.tryParse(query['resident_id'] ?? '');
-    final hasResident = residentId != null && residentId > 0;
+    if (residentId == null || residentId <= 0) {
+      return const LocalResponse(400, {
+        'success': false,
+        'message': 'Valid resident_id is required.',
+      });
+    }
+    if (authUserId != null && authUserId > 0 && authUserId != residentId) {
+      return const LocalResponse(403, {
+        'success': false,
+        'message': 'Unauthorized: cannot access another resident\'s services.',
+      });
+    }
+    const hasResident = true;
 
     final rawRows = db.select(
       '''
@@ -70,10 +83,10 @@ class ResidentMyServicesHandler {
       )
       LEFT JOIN Users u_init ON term.initiator_user_id = u_init.user_id
       LEFT JOIN Users u_rec ON term.recipient_user_id = u_rec.user_id
-      ${hasResident ? 'WHERE sr.resident_id = ?' : ''}
+      WHERE sr.resident_id = ?
       ORDER BY sr.created_at ASC, sr.request_id ASC;
       ''',
-      hasResident ? [residentId] : const [],
+      [residentId],
     );
 
     final seenReqIds = <int>{};
@@ -427,6 +440,31 @@ class ResidentMyServicesHandler {
           'quantity': quantityVal.isNotEmpty ? quantityVal : '1 $unitStr',
           'schedule': scheduleList,
           'visits': visitsList,
+          'today_visit_status': (parsedDays is Map &&
+                  parsedDays['visit_statuses'] is Map &&
+                  (parsedDays['visit_statuses'] as Map)[todayYmd] is Map)
+              ? ((parsedDays['visit_statuses'] as Map)[todayYmd] as Map)['status']
+                  ?.toString()
+              : null,
+          'today_visit_reason': (parsedDays is Map &&
+                  parsedDays['visit_statuses'] is Map &&
+                  (parsedDays['visit_statuses'] as Map)[todayYmd] is Map)
+              ? ((parsedDays['visit_statuses'] as Map)[todayYmd] as Map)['reason']
+                  ?.toString()
+              : null,
+          'today_is_delayed': (parsedDays is Map &&
+                  parsedDays['visit_statuses'] is Map &&
+                  (parsedDays['visit_statuses'] as Map)[todayYmd] is Map)
+              ? ((parsedDays['visit_statuses'] as Map)[todayYmd] as Map)['is_delayed'] ==
+                  true
+              : false,
+          'today_delay_minutes': (parsedDays is Map &&
+                  parsedDays['visit_statuses'] is Map &&
+                  (parsedDays['visit_statuses'] as Map)[todayYmd] is Map)
+              ? (((parsedDays['visit_statuses'] as Map)[todayYmd]
+                      as Map)['delay_minutes'] as num?)
+                  ?.toInt()
+              : null,
           'shared_away_dates':
               AlternateAssignmentHelper.getSharedAwayDatesForResident(
             parsedDays,
@@ -537,18 +575,50 @@ class ResidentMyServicesHandler {
             ? Map<String, dynamic>.from(sharedArr[arrId.toString()] as Map)
             : <String, dynamic>{};
 
-        var sharedDays = (arrEntry['selected_days'] is List)
+        final explicitSelectedDates = (arrEntry['selected_dates'] is List)
+            ? (arrEntry['selected_dates'] as List)
+                .map((d) => JsonScheduleHelper.formatSqlDate(d))
+                .whereType<String>()
+                .toSet()
+                .toList()
+            : <String>[];
+        final explicitSelectedDays = (arrEntry['selected_days'] is List)
             ? (arrEntry['selected_days'] as List)
                 .map((d) => d.toString().trim())
                 .where((d) => d.isNotEmpty)
                 .toList()
             : <String>[];
-        if (sharedDays.isEmpty && sRow['shared_service_date'] != null) {
-          final fb =
-              GeoHelper.getDayNameFromDateString(sRow['shared_service_date'].toString());
-          if (fb.isNotEmpty) sharedDays = [fb];
+        final sharedDateStr = sRow['shared_service_date']?.toString();
+        final exactSharedDates = explicitSelectedDates.isNotEmpty
+            ? (explicitSelectedDates..sort())
+            : <String>[
+                if (sharedDateStr != null && sharedDateStr.isNotEmpty)
+                  sharedDateStr,
+              ];
+        final maxSharedDate =
+            exactSharedDates.isNotEmpty ? exactSharedDates.last : sharedDateStr;
+
+        var sharedDays = List<String>.from(explicitSelectedDays);
+        if (sharedDays.isEmpty) {
+          for (final dStr in exactSharedDates) {
+            final dn = GeoHelper.getDayNameFromDateString(dStr);
+            if (dn.isNotEmpty && !sharedDays.contains(dn)) {
+              sharedDays.add(dn);
+            }
+          }
         }
         if (sharedDays.isEmpty) sharedDays = ['Scheduled Days'];
+
+        final isExpiredShared = exactSharedDates.isNotEmpty &&
+            exactSharedDates.every((d) => d.compareTo(todayYmd) < 0);
+        final todayCoversShared = exactSharedDates.contains(todayYmd);
+
+        final visitStatusesObj = parsedJson['visit_statuses'] is Map
+            ? Map<String, dynamic>.from(parsedJson['visit_statuses'] as Map)
+            : <String, dynamic>{};
+        final todayVisitInfo = (todayCoversShared && visitStatusesObj[todayYmd] is Map)
+            ? Map<String, dynamic>.from(visitStatusesObj[todayYmd] as Map)
+            : null;
 
         final effectiveShift = ShiftValidationHelper.canonicalShiftTitle(
             arrEntry['shift_title'] ?? sRow['arrangement_shift'] ?? 'Morning');
@@ -610,9 +680,19 @@ class ResidentMyServicesHandler {
           'unit': sRow['subservice_unit'] ?? '',
           'request_kind': 'Shared',
           'service_type': 'Shared',
-          'repeat_type': 'Weekly',
-          'status': 'Accepted',
+          'repeat_type': exactSharedDates.length <= 1 ? 'One-Time' : 'Custom',
+          'status': isExpiredShared ? 'Expired' : 'Accepted',
+          'is_expired': isExpiredShared,
+          'is_date_scoped_share': true,
+          'selected_dates': exactSharedDates,
+          'end_date': maxSharedDate,
+          'expiry_date': maxSharedDate,
+          'today_covered': todayCoversShared,
+          'arrangement_status': sRow['arrangement_status'],
+          'shared_service_date': sRow['shared_service_date'],
           'start_date': sRow['shared_service_date'] ?? sRow['start_date'],
+          'today_visit_status': todayVisitInfo?['status']?.toString(),
+          'today_visit_reason': todayVisitInfo?['reason']?.toString(),
           'from_time': sRow['from_time'] ?? '06:00',
           'to_time': sRow['to_time'] ?? '10:00',
           'service_price': sRow['service_price'] ?? sRow['provider_unit_price'] ?? 0,
@@ -702,10 +782,28 @@ class ResidentMyServicesHandler {
     }
 
     for (final s in returnedServices) {
-      final att = todayAttMap[s['request_id']];
+      final isSharedItem = s['is_shared_service'] == true;
+      final allowTodayAtt = !isSharedItem || s['today_covered'] == true;
+      final att = allowTodayAtt ? todayAttMap[s['request_id']] : null;
       s['today_date'] = todayYmd;
       s['today_attendance'] = att;
+      s['today_attendance_id'] = att?['attendance_id'];
       s['today_attendance_status'] = att?['attendance_status'] ?? 'Scheduled';
+      final attId = att?['attendance_id'];
+      if (attId != null) {
+        final myR = db.select(
+          '''
+          SELECT rating_id, attendance_id, request_id, rater_user_id, ratee_user_id,
+                 rater_role, stars, comment, created_at, updated_at
+          FROM DeliveryRatings
+          WHERE attendance_id = ? AND rater_user_id = ?
+          LIMIT 1;
+          ''',
+          [attId, residentId],
+        );
+        s['today_my_rating'] =
+            myR.isNotEmpty ? Map<String, dynamic>.from(myR.first) : null;
+      }
 
       if (s['is_shared_service'] != true) {
         final altDeliveryStatuses = <String, dynamic>{};
@@ -778,7 +876,7 @@ class ResidentMyServicesHandler {
                   vStatusLower == 'alternative accepted';
 
           var state = 'Pending';
-          var label = 'Shared â€“ Awaiting Acceptance';
+          var label = 'Shared - Awaiting Acceptance';
           if (isCompletedOnDate) {
             state = 'Completed';
             label = 'Completed';

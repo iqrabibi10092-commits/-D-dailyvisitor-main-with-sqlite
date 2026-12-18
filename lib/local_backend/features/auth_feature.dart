@@ -1,4 +1,4 @@
-﻿import 'dart:typed_data';
+import 'dart:typed_data';
 
 import 'package:sqlite3/sqlite3.dart';
 
@@ -75,6 +75,7 @@ class AuthHandler {
               : null)
           : null;
 
+      final hashedPassword = PasswordHashHelper.hashPassword(userPassword);
       late Map<String, dynamic> createdUser;
       LocalDatabaseManager.instance.runInTransaction((txDb) {
         final res = txDb.select(
@@ -87,7 +88,7 @@ class AuthHandler {
           [
             userName,
             userEmail,
-            userPassword,
+            hashedPassword,
             gender,
             contactNo,
             normalizedRole,
@@ -148,9 +149,10 @@ class AuthHandler {
       '''
       SELECT user_id, user_name, user_email, user_password, gender, contact_no, role, user_image, service_name
       FROM Users
-      WHERE user_email = ? AND user_password = ?;
+      WHERE user_email = ?
+      LIMIT 1;
       ''',
-      [userEmail, userPassword],
+      [userEmail],
     );
 
     if (result.isEmpty) {
@@ -160,7 +162,22 @@ class AuthHandler {
     }
 
     final user = Map<String, dynamic>.from(result.first);
+    final storedPassword = (user.remove('user_password') ?? '').toString();
+    if (!PasswordHashHelper.verifyPassword(userPassword, storedPassword)) {
+      return const LocalResponse(401, {
+        'message': 'Invalid email and/or password',
+      });
+    }
+
     final userId = user['user_id'] as int;
+    // Migrate legacy plaintext or older sha256_iter hash to PBKDF2-HMAC-SHA256 on login.
+    if (!PasswordHashHelper.isCurrentStandard(storedPassword)) {
+      final upgradedHash = PasswordHashHelper.hashPassword(userPassword);
+      db.execute(
+        'UPDATE Users SET user_password = ? WHERE user_id = ?;',
+        [upgradedHash, userId],
+      );
+    }
 
     if (user['role'] == 'PROVIDER' &&
         (user['service_name'] == null || user['service_name'].toString().trim().isEmpty)) {

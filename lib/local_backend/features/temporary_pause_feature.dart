@@ -1,4 +1,4 @@
-﻿import 'package:sqlite3/sqlite3.dart';
+import 'package:sqlite3/sqlite3.dart';
 
 import '../api_router.dart';
 import '../features/temporary_pause_rules.dart';
@@ -26,7 +26,7 @@ class TemporaryPauseHandler {
     final p = (parentName ?? '').toString().trim();
     final s = (subName ?? '').toString().trim();
     if (p.isNotEmpty && s.isNotEmpty && p.toLowerCase() != s.toLowerCase()) {
-      return '$p â€¢ $s';
+      return '$p - $s';
     }
     return s.isNotEmpty ? s : (p.isNotEmpty ? p : 'Service');
   }

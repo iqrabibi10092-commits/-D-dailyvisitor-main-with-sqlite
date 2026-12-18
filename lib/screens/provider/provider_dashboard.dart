@@ -677,8 +677,9 @@ class _ProviderDashboardState extends State<ProviderDashboard> {
               const SizedBox(height: 24),
 
               // ====================================================
-              // LOCATION SECTION (CHANGE LOCATION)
+              // LOCATION SECTION (Hidden as requested)
               // ====================================================
+              /*
               if (!hasSavedLocation)
                 Card(
                   color: Colors.amber.shade50,
@@ -779,16 +780,13 @@ class _ProviderDashboardState extends State<ProviderDashboard> {
                             ],
                           ),
                         ),
-                        TextButton(
-                          onPressed: openLocation,
-                          child: const Text("Change My Location"),
-                        ),
                       ],
                     ),
                   ),
                 ),
 
               const SizedBox(height: 20),
+              */
             ],
           ),
         ),
@@ -810,6 +808,7 @@ class _ProviderDashboardState extends State<ProviderDashboard> {
 
   bool _canStart(ProviderVisitModel visit) {
     if (visit.status == 'In Progress' ||
+        visit.status == 'Stopped' ||
         visit.status == 'Arrived' ||
         visit.status == 'Completed' ||
         visit.status == 'Unable' ||
@@ -820,6 +819,7 @@ class _ProviderDashboardState extends State<ProviderDashboard> {
   }
 
   String? _cantStartReason(ProviderVisitModel visit) {
+    if (visit.status == 'Stopped') return 'Stopped';
     if (visit.status == 'Completed') return 'Completed';
     if (visit.status == 'Unable') return 'Marked unable';
     if (visit.status == 'Cancelled') return 'Cancelled';
@@ -850,7 +850,25 @@ class _ProviderDashboardState extends State<ProviderDashboard> {
         body: body,
       );
       if (!mounted) return;
-      _showMessage(result['message']?.toString() ?? 'Visit status updated.');
+      if (status == 'In Progress') {
+        ProviderTrackingService.instance.startTrackingForProvider(providerId);
+        await Navigator.push(
+          context,
+          MaterialPageRoute(
+            builder: (context) => ProviderIAmHereScreen(
+              targetResidentId: (visit.isSharedDelivery && visit.deliverToUserId != null)
+                  ? visit.deliverToUserId
+                  : visit.residentId,
+              targetRequestId: visit.requestId,
+              targetServiceName: visit.service,
+              autoStartSimulation: true,
+            ),
+          ),
+        );
+        if (!mounted) return;
+      } else {
+        _showMessage(result['message']?.toString() ?? 'Visit status updated.');
+      }
       await loadTodayVisits();
     } catch (error) {
       if (!mounted) return;
@@ -898,6 +916,21 @@ class _ProviderDashboardState extends State<ProviderDashboard> {
     );
     if (reason == null || reason.isEmpty) return;
     await _updateVisit(visit, 'Unable', reason: reason);
+  }
+
+  Future<void> _stopVisit(ProviderVisitModel visit) async {
+    final reason = await TextInputDialog.show(
+      context: context,
+      title: 'Stop Delivery Temporarily',
+      labelText: 'Why is the delivery stopped?',
+      hintText: 'Example: Bike puncture / Traffic / 30 min delay',
+      confirmText: 'Stop Delivery',
+      confirmColor: Colors.orange,
+      maxLines: 3,
+    );
+    if (reason == null || reason.isEmpty) return;
+    await ProviderTrackingService.instance.stopTracking(keepSession: true);
+    await _updateVisit(visit, 'Stopped', reason: reason);
   }
 
   Future<void> _openCoServiceProviderScreen(ProviderVisitModel visit) async {
@@ -1045,7 +1078,7 @@ class _ProviderDashboardState extends State<ProviderDashboard> {
 
     final activeTodayVisits = todayVisits.where((v) {
       final st = v.status.trim().toLowerCase();
-      return !v.isCompleted && st != 'completed' && st != 'cancelled';
+      return st != 'cancelled';
     }).toList();
 
     if (activeTodayVisits.isEmpty) {
@@ -1269,6 +1302,8 @@ class _ProviderDashboardState extends State<ProviderDashboard> {
                             canStart: _canStart(visit),
                             cantStartReason: _cantStartReason(visit),
                             onStartVisit: () => _updateVisit(visit, 'In Progress'),
+                            onStop: () => _stopVisit(visit),
+                            onResume: () => _updateVisit(visit, 'In Progress'),
                             onUnable: () => _unableToVisit(visit),
                             onArrived: () => _verifyArrival(visit),
                             onComplete: () => _updateVisit(visit, 'Completed'),

@@ -841,9 +841,9 @@ class _ProfileScreenState extends State<ProfileScreen> {
       final confirmed = await showDialog<bool>(
         context: context,
         builder: (ctx) => AlertDialog(
-          title: const Text('Confirm Database Restore'),
+          title: const Text('Warning: Replace Database?'),
           content: const Text(
-            'Restoring this backup will replace all current local records in the app database. Continue?',
+            'Restoring this backup will permanently overwrite ALL current local data (users, addresses, services, attendance, payments, and local profile images). Export a fresh backup first if you want to keep current records. Continue?',
           ),
           actions: [
             TextButton(

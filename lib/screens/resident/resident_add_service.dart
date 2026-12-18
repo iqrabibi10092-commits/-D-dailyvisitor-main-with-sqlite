@@ -414,7 +414,17 @@ class _ResidentAddServiceState extends State<ResidentAddService> {
                     const SizedBox(width: 12),
                     Expanded(
                       child: InkWell(
-                        onTap: () => setState(() => serviceType = 'Regular'),
+                        onTap: () => setState(() {
+                          serviceType = 'Regular';
+                          if (weekDays.every((d) => selectedDays[d] != true)) {
+                            for (final d in weekDays) {
+                              selectedDays[d] = true;
+                              if (selectedShifts[d]!.isEmpty) {
+                                selectedShifts[d]!.add('Morning');
+                              }
+                            }
+                          }
+                        }),
                         child: Container(
                           padding: const EdgeInsets.symmetric(vertical: 12),
                           decoration: BoxDecoration(
@@ -544,10 +554,46 @@ class _ResidentAddServiceState extends State<ResidentAddService> {
                   ),
                   const SizedBox(height: 4),
                   const Text(
-                    'Select which days you want this service recurring every week.',
+                    'Select All Days or uncheck specific days and choose your preferred shift.',
                     style: TextStyle(fontSize: 13, color: Colors.black54),
                   ),
                   const SizedBox(height: 10),
+                  Container(
+                    margin: const EdgeInsets.only(bottom: 10),
+                    decoration: BoxDecoration(
+                      color: weekDays.every((d) => selectedDays[d] == true)
+                          ? Colors.blue.shade50
+                          : Colors.grey.shade50,
+                      border: Border.all(
+                        color: weekDays.every((d) => selectedDays[d] == true)
+                            ? Colors.blue.shade400
+                            : Colors.grey.shade300,
+                      ),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: CheckboxListTile(
+                      title: const Text(
+                        'All Days (Monday – Sunday)',
+                        style: TextStyle(fontWeight: FontWeight.bold),
+                      ),
+                      subtitle: const Text(
+                        'Select or unselect all 7 days at once',
+                        style: TextStyle(fontSize: 12),
+                      ),
+                      value: weekDays.every((d) => selectedDays[d] == true),
+                      onChanged: (value) => setState(() {
+                        final selectAll = value ?? false;
+                        for (final d in weekDays) {
+                          selectedDays[d] = selectAll;
+                          if (!selectAll) {
+                            selectedShifts[d]!.clear();
+                          } else if (selectedShifts[d]!.isEmpty) {
+                            selectedShifts[d]!.add('Morning');
+                          }
+                        }
+                      }),
+                    ),
+                  ),
                   ...weekDays.map(
                     (day) => Container(
                       margin: const EdgeInsets.only(bottom: 10),

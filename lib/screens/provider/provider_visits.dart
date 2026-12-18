@@ -4,6 +4,7 @@ import '../../models/provider_visit_model.dart';
 import '../../services/api_service.dart';
 import '../../services/app_clock_service.dart';
 import '../../services/global.dart';
+import '../../services/provider_tracking_service.dart';
 import 'provider_visit_details.dart';
 import 'provider_visit_card.dart';
 import '../common/alternative_service_screen.dart';
@@ -260,6 +261,9 @@ class _ProviderVisitsState extends State<ProviderVisits> {
         body: body,
       );
       if (!mounted) return;
+      if (status == 'In Progress') {
+        ProviderTrackingService.instance.startTrackingForProvider(providerId);
+      }
       _showMessage(result['message']?.toString() ?? 'Visit status updated.');
       setState(() {
         final index = visits.indexWhere(
@@ -335,6 +339,21 @@ class _ProviderVisitsState extends State<ProviderVisits> {
     );
     if (reason == null || reason.isEmpty) return;
     await _updateVisit(visit, 'Unable', reason: reason);
+  }
+
+  Future<void> _stopVisit(ProviderVisitModel visit) async {
+    final reason = await TextInputDialog.show(
+      context: context,
+      title: 'Stop Delivery Temporarily',
+      description: 'Why is the delivery stopped for now?',
+      hintText: 'Example: Bike puncture / Traffic / 30 min delay',
+      confirmText: 'Stop Delivery',
+      confirmColor: Colors.orange,
+      maxLines: 3,
+    );
+    if (reason == null || reason.isEmpty) return;
+    await ProviderTrackingService.instance.stopTracking(keepSession: true);
+    await _updateVisit(visit, 'Stopped', reason: reason);
   }
 
   Future<void> _openCoServiceProviderScreen() async {
@@ -428,6 +447,7 @@ class _ProviderVisitsState extends State<ProviderVisits> {
       return false;
     }
     if (visit.status == 'In Progress' ||
+        visit.status == 'Stopped' ||
         visit.status == 'Arrived' ||
         visit.status == 'Completed' ||
         visit.status == 'Unable' ||
@@ -1181,6 +1201,8 @@ class _ProviderVisitsState extends State<ProviderVisits> {
     return ProviderVisitCard(
       visit: visit,
       onStartVisit: () => _updateVisit(visit, 'In Progress'),
+      onStop: () => _stopVisit(visit),
+      onResume: () => _updateVisit(visit, 'In Progress'),
       onUnable: () => _unableToVisit(visit),
       onArrived: () => _verifyArrival(visit),
       onComplete: () => _updateVisit(visit, 'Completed'),
