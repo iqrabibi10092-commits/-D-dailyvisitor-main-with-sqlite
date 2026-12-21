@@ -46,6 +46,9 @@ class ProviderVisitModel {
   final int? deliverToUserId;
   final String? deliverToName;
   final String? sharedNote;
+  final String requestKind;
+
+  bool get isExtra => requestKind.trim().toLowerCase() == 'extra';
 
   const ProviderVisitModel({
     required this.requestId,
@@ -95,6 +98,7 @@ class ProviderVisitModel {
     this.deliverToUserId,
     this.deliverToName,
     this.sharedNote,
+    this.requestKind = 'Regular',
   }) : visitorName = visitorName ?? clientName;
 
   String get areaCityDisplay {
@@ -310,6 +314,7 @@ class ProviderVisitModel {
           : int.tryParse(json['deliver_to_user_id']?.toString() ?? ''),
       deliverToName: json['deliver_to_name']?.toString(),
       sharedNote: json['shared_note']?.toString(),
+      requestKind: (json['request_kind'] ?? 'Regular').toString(),
     );
   }
 }

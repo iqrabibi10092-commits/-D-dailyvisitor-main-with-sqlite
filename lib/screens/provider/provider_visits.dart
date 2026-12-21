@@ -5,6 +5,7 @@ import '../../services/api_service.dart';
 import '../../services/app_clock_service.dart';
 import '../../services/global.dart';
 import '../../services/provider_tracking_service.dart';
+import 'provider_i_am_here.dart';
 import 'provider_visit_details.dart';
 import 'provider_visit_card.dart';
 import '../common/alternative_service_screen.dart';
@@ -71,7 +72,7 @@ class ProviderVisits extends StatefulWidget {
           sLower.contains(pLower)) {
         return sub;
       }
-      return '$parent – $sub';
+      return '$parent â€“ $sub';
     }
     if (!isGeneric(parent)) {
       return parent;
@@ -263,6 +264,21 @@ class _ProviderVisitsState extends State<ProviderVisits> {
       if (!mounted) return;
       if (status == 'In Progress') {
         ProviderTrackingService.instance.startTrackingForProvider(providerId);
+        await Navigator.push(
+          context,
+          MaterialPageRoute(
+            builder: (context) => ProviderIAmHereScreen(
+              targetResidentId: (visit.isSharedDelivery && visit.deliverToUserId != null)
+                  ? visit.deliverToUserId
+                  : visit.residentId,
+              targetRequestId: visit.requestId,
+              targetServiceName: visit.service,
+              targetDate: visit.date,
+              autoStartSimulation: true,
+            ),
+          ),
+        );
+        if (!mounted) return;
       }
       _showMessage(result['message']?.toString() ?? 'Visit status updated.');
       setState(() {
@@ -890,7 +906,7 @@ class _ProviderVisitsState extends State<ProviderVisits> {
                           if (shift.isNotEmpty || qty.isNotEmpty) ...[
                             const SizedBox(height: 2),
                             Text(
-                              [if (shift.isNotEmpty) 'Shift: $shift', if (qty.isNotEmpty) 'Qty: $qty'].join(' • '),
+                              [if (shift.isNotEmpty) 'Shift: $shift', if (qty.isNotEmpty) 'Qty: $qty'].join(' â€¢ '),
                               style: TextStyle(
                                 fontSize: 11.5,
                                 color: Colors.grey.shade600,
@@ -958,7 +974,7 @@ class _ProviderVisitsState extends State<ProviderVisits> {
                                 'Extra Item',
                                 if (shift.isNotEmpty) 'Shift: $shift',
                                 if (qty.isNotEmpty) 'Qty: $qty',
-                              ].join(' • '),
+                              ].join(' â€¢ '),
                               style: TextStyle(
                                 fontSize: 11.5,
                                 color: Colors.orange.shade900,
@@ -1135,7 +1151,7 @@ class _ProviderVisitsState extends State<ProviderVisits> {
                   const SizedBox(width: 10),
                   Expanded(
                     child: Text(
-                      "$title — $count $customerWord",
+                      "$title â€” $count $customerWord",
                       style: const TextStyle(
                         fontSize: 15,
                         fontWeight: FontWeight.bold,

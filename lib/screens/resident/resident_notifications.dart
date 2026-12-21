@@ -15,6 +15,7 @@ import '../../services/notification_sort_helper.dart';
 import '../../widgets/delivery_confirmation_card.dart';
 import '../../widgets/map_search_bar.dart';
 import '../../widgets/profile_avatar.dart';
+import 'resident_services.dart';
 
 typedef ResidentNotificationsApiGet = Future<dynamic> Function(String endpoint);
 typedef ResidentNotificationsApiPost = Future<dynamic> Function(
@@ -677,6 +678,8 @@ class _ResidentNotificationsState extends State<ResidentNotifications> {
     final serviceName = (details['service_name'] ?? '').trim();
     final formattedDates = (details['formatted_dates'] ?? '').trim();
     final timeStr = (details['time'] ?? '').trim();
+    final quantityStr =
+        (details['quantity'] ?? notification['quantity'] ?? '').toString().trim();
     final address = (details['delivery_address'] ?? '').trim();
     final notes = (details['notes'] ?? '').trim();
     final createdAt = notification['created_at']?.toString() ?? '';
@@ -750,6 +753,14 @@ class _ResidentNotificationsState extends State<ResidentNotifications> {
                     label: 'Shared Date(s):',
                     value: formattedDates,
                     iconColor: Colors.blue.shade700,
+                    highlightValue: true,
+                  ),
+                if (quantityStr.isNotEmpty)
+                  _buildDetailRow(
+                    icon: Icons.scale_outlined,
+                    label: 'Quantity:',
+                    value: quantityStr,
+                    iconColor: Colors.teal.shade700,
                     highlightValue: true,
                   ),
                 if (timeStr.isNotEmpty)
@@ -884,12 +895,24 @@ class _ResidentNotificationsState extends State<ResidentNotifications> {
         notification['sender_user_name'] ??
         'A user';
     final createdAt = notification['created_at']?.toString() ?? '';
+    final friendReqId = int.tryParse(
+      (notification['friend_request_id'] ?? '').toString(),
+    );
+    final rawStatus = (notification['friend_request_status'] ?? '')
+        .toString()
+        .trim()
+        .toLowerCase();
+    final hasValidLink = friendReqId != null && friendReqId > 0;
+    final canRespond = hasValidLink && rawStatus == 'pending';
+    final displayMessage = (notification['message'] ?? '').toString().trim();
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Text(
-          '$senderName sent you a friend request.',
+          displayMessage.isNotEmpty
+              ? displayMessage
+              : '$senderName sent you a friend request.',
           style: const TextStyle(
             fontSize: 14,
             fontWeight: FontWeight.w600,
@@ -907,47 +930,71 @@ class _ResidentNotificationsState extends State<ResidentNotifications> {
             ),
           ],
         ),
-        const SizedBox(height: 12),
-        Row(
-          children: [
-            Expanded(
-              child: OutlinedButton(
-                onPressed: () => respondToFriendRequest(notification, 'reject'),
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: Colors.grey.shade700,
-                  side: BorderSide(color: Colors.grey.shade400),
-                  padding: const EdgeInsets.symmetric(vertical: 10),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(8),
+        if (canRespond) ...[
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: OutlinedButton(
+                  onPressed: () => respondToFriendRequest(notification, 'reject'),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: Colors.grey.shade700,
+                    side: BorderSide(color: Colors.grey.shade400),
+                    padding: const EdgeInsets.symmetric(vertical: 10),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                  ),
+                  child: const Text(
+                    'Reject',
+                    style: TextStyle(fontWeight: FontWeight.bold),
                   ),
                 ),
-                child: const Text(
-                  'Reject',
-                  style: TextStyle(fontWeight: FontWeight.bold),
-                ),
               ),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: ElevatedButton(
-                onPressed: () => respondToFriendRequest(notification, 'accept'),
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: Colors.blue.shade700,
-                  foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(vertical: 10),
-                  elevation: 0,
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(8),
+              const SizedBox(width: 10),
+              Expanded(
+                child: ElevatedButton(
+                  onPressed: () => respondToFriendRequest(notification, 'accept'),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: Colors.blue.shade700,
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(vertical: 10),
+                    elevation: 0,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                  ),
+                  child: const Text(
+                    'Accept Friend',
+                    style: TextStyle(fontWeight: FontWeight.bold),
                   ),
                 ),
-                child: const Text(
-                  'Accept Friend',
-                  style: TextStyle(fontWeight: FontWeight.bold),
-                ),
+              ),
+            ],
+          ),
+        ] else if (rawStatus == 'accepted' || rawStatus == 'rejected') ...[
+          const SizedBox(height: 10),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            decoration: BoxDecoration(
+              color: (rawStatus == 'accepted' ? Colors.green : Colors.red)
+                  .withValues(alpha: 0.1),
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Text(
+              rawStatus == 'accepted'
+                  ? 'Friend request accepted'
+                  : 'Friend request declined',
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: rawStatus == 'accepted'
+                    ? Colors.green.shade700
+                    : Colors.red.shade700,
               ),
             ),
-          ],
-        ),
+          ),
+        ],
       ],
     );
   }
@@ -1492,9 +1539,21 @@ class _ResidentNotificationsState extends State<ResidentNotifications> {
                           (notification['sharing_action'] == 'accepted' ||
                               notification['sharing_action'] == 'rejected');
 
-                      final isFriendRequest = type == 'friend_request' ||
-                          rawType == 'FriendRequest' ||
-                          title.toLowerCase().contains('friend request');
+                      // Classify strictly by actual notification type — NEVER by
+                      // broad title substring matching ('friend request' matched
+                      // Accepted / Declined notifications too!).
+                      final titleLower = title.toLowerCase();
+                      final isFriendDecision = rawType == 'FriendAccepted' ||
+                          rawType == 'FriendRejected' ||
+                          type == 'friend_accepted' ||
+                          type == 'friend_rejected' ||
+                          (titleLower.contains('friend request') &&
+                              (titleLower.contains('accepted') ||
+                                  titleLower.contains('declined') ||
+                                  titleLower.contains('rejected')));
+                      final isFriendRequest = !isFriendDecision &&
+                          (type == 'friend_request' ||
+                              rawType == 'FriendRequest');
 
                       final isArrival = type == 'provider_arrived' ||
                           rawType == 'ProviderArrived' ||
@@ -1623,7 +1682,52 @@ class _ResidentNotificationsState extends State<ResidentNotifications> {
                                         const SizedBox(height: 10),
 
                                         // Body presentation based on notification type
-                                        if (isTermination)
+                                        if (title == 'Service Ended by Provider')
+                                          Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
+                                            children: [
+                                              Text(
+                                                (notification['message'] ?? '')
+                                                    .toString(),
+                                                style: TextStyle(
+                                                  fontSize: 13.5,
+                                                  color: Colors.grey.shade800,
+                                                  height: 1.4,
+                                                ),
+                                              ),
+                                              const SizedBox(height: 10),
+                                              SizedBox(
+                                                width: double.infinity,
+                                                child: OutlinedButton.icon(
+                                                  onPressed: () {
+                                                    Navigator.of(context).push(
+                                                      MaterialPageRoute(
+                                                        builder: (_) =>
+                                                            const ResidentServices(),
+                                                      ),
+                                                    );
+                                                  },
+                                                  icon: const Icon(
+                                                    Icons.search,
+                                                    size: 18,
+                                                  ),
+                                                  label: const Text(
+                                                    'Find Another Provider',
+                                                  ),
+                                                  style: OutlinedButton.styleFrom(
+                                                    foregroundColor:
+                                                        Colors.blue.shade700,
+                                                    side: BorderSide(
+                                                      color:
+                                                          Colors.blue.shade300,
+                                                    ),
+                                                  ),
+                                                ),
+                                              ),
+                                            ],
+                                          )
+                                        else if (isTermination)
                                           TerminationNotificationBody(
                                             notification: notification,
                                             onRespond: (action) =>

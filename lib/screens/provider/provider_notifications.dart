@@ -2,12 +2,14 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 
+import '../../services/ad_feature_config.dart';
 import '../../services/api_service.dart';
 import '../../services/global.dart';
 import '../../services/notification_sort_helper.dart';
 import '../../widgets/profile_avatar.dart';
 import '../../widgets/termination_notification_card.dart';
 import '../../widgets/user_reputation_sheet.dart';
+import 'advertisement_payment_screen.dart';
 import 'provider_visits.dart';
 
 typedef ProviderNotificationsApiGet = Future<dynamic> Function(
@@ -38,6 +40,7 @@ class _ProviderNotificationsState extends State<ProviderNotifications> {
   String? errorMessage;
   int? processingRequestId;
   String? processingExtraDateKey;
+  final Map<int, String> _adRequestStatusById = <int, String>{};
 
   @override
   void initState() {
@@ -75,6 +78,29 @@ class _ProviderNotificationsState extends State<ProviderNotifications> {
           (item) => Map<String, dynamic>.from(item),
         ),
       );
+      if (isAdsFeatureEnabled) {
+        try {
+          final adsRes = await getter(
+            '/api/ads/requests',
+            queryParameters: {'user_id': '$userId'},
+            headers: {'x-user-id': '$userId'},
+          );
+          if (adsRes is Map && adsRes['requests'] is List) {
+            _adRequestStatusById.clear();
+            for (final raw in (adsRes['requests'] as List)) {
+              if (raw is! Map) continue;
+              final id = int.tryParse((raw['ad_request_id'] ?? '').toString());
+              final st = (raw['status'] ?? '').toString().trim();
+              if (id != null && st.isNotEmpty) {
+                _adRequestStatusById[id] = st;
+              }
+            }
+          }
+        } catch (_) {
+          // Non-blocking: notifications still render if ad lookup fails.
+        }
+      }
+      if (!mounted) return;
       setState(() {
         notifications
           ..clear()
@@ -169,6 +195,36 @@ class _ProviderNotificationsState extends State<ProviderNotifications> {
     } finally {
       if (mounted) setState(() => processingRequestId = null);
     }
+  }
+
+  Future<void> _submitDemoPaymentForAd(
+    Map<String, dynamic> notification,
+  ) async {
+    final userId = currentUser?.userId;
+    final adRequestId = int.tryParse(
+      (notification['related_notification_id'] ??
+              notification['ad_request_id'] ??
+              '')
+          .toString(),
+    );
+    if (userId == null || adRequestId == null || adRequestId <= 0) {
+      _showMessage('Unable to identify advertisement request.');
+      return;
+    }
+
+    final paid = await Navigator.of(context).push<bool>(
+      MaterialPageRoute(
+        builder: (_) => AdvertisementPaymentScreen(
+          adRequestId: adRequestId,
+          apiGet: widget.apiGet,
+          apiPost: widget.apiPost,
+        ),
+      ),
+    );
+    if (paid != true || !mounted) return;
+    await markRead(notification);
+    if (!mounted) return;
+    await loadNotifications();
   }
 
   Future<void> respondToFriendRequest(
@@ -1673,6 +1729,93 @@ class _ProviderNotificationsState extends State<ProviderNotifications> {
                                           ),
                                       ],
                                     ),
+                                    if (isAdsFeatureEnabled &&
+                                        ((notification['notification_type'] ?? '')
+                                                    .toString() ==
+                                                'AdPaymentRequested' ||
+                                            (notification['notification_type'] ?? '')
+                                                    .toString() ==
+                                                'AdPaymentRejected')) ...[
+                                      const SizedBox(height: 10),
+                                      Builder(
+                                        builder: (context) {
+                                          final adId = int.tryParse(
+                                            (notification['related_notification_id'] ??
+                                                    notification['ad_request_id'] ??
+                                                    '')
+                                                .toString(),
+                                          );
+                                          final liveStatus = adId != null
+                                              ? _adRequestStatusById[adId]
+                                              : null;
+                                          final canPayNow = liveStatus == null ||
+                                              liveStatus ==
+                                                  'Waiting for Demo Payment' ||
+                                              liveStatus == 'Payment Rejected';
+                                          if (!canPayNow) {
+                                            final isActive = liveStatus == 'Active';
+                                            final badgeColor = isActive
+                                                ? Colors.green.shade700
+                                                : liveStatus == 'Expired'
+                                                    ? Colors.grey.shade700
+                                                    : Colors.purple.shade700;
+                                            return Container(
+                                              width: double.infinity,
+                                              padding: const EdgeInsets.symmetric(
+                                                horizontal: 10,
+                                                vertical: 8,
+                                              ),
+                                              decoration: BoxDecoration(
+                                                color: badgeColor.withValues(alpha: 0.1),
+                                                borderRadius: BorderRadius.circular(8),
+                                                border: Border.all(
+                                                  color: badgeColor.withValues(alpha: 0.3),
+                                                ),
+                                              ),
+                                              child: Text(
+                                                'Status: $liveStatus',
+                                                style: TextStyle(
+                                                  fontSize: 12.5,
+                                                  fontWeight: FontWeight.w700,
+                                                  color: badgeColor,
+                                                ),
+                                              ),
+                                            );
+                                          }
+                                          return SizedBox(
+                                            width: double.infinity,
+                                            child: ElevatedButton.icon(
+                                              onPressed: processingRequestId == null
+                                                  ? () => _submitDemoPaymentForAd(
+                                                        notification,
+                                                      )
+                                                  : null,
+                                              icon: const Icon(
+                                                Icons.payments_outlined,
+                                                size: 18,
+                                              ),
+                                              style: ElevatedButton.styleFrom(
+                                                backgroundColor:
+                                                    const Color(0xFF1565C0),
+                                                foregroundColor: Colors.white,
+                                              ),
+                                              label: Text(
+                                                (liveStatus ??
+                                                            notification[
+                                                                'notification_type']) ==
+                                                        'Payment Rejected' ||
+                                                    (notification['notification_type'] ??
+                                                                '')
+                                                            .toString() ==
+                                                        'AdPaymentRejected'
+                                                    ? 'Resubmit Payment Confirmation'
+                                                    : 'Submit Payment Confirmation',
+                                              ),
+                                            ),
+                                          );
+                                        },
+                                      ),
+                                    ],
                                     if (isSharedService) ...[
                                       const SizedBox(height: 10),
                                       Builder(
@@ -1776,10 +1919,12 @@ class _ProviderNotificationsState extends State<ProviderNotifications> {
                                     ],
                                     if (isFriendRequest) ...[
                                       const SizedBox(height: 10),
-                                      if ((notification['friend_request_status'] ?? 'Pending')
-                                              .toString()
-                                              .toLowerCase() ==
-                                          'pending')
+                                      if ((int.tryParse((notification['friend_request_id'] ?? '').toString()) ?? 0) > 0 &&
+                                          (notification['friend_request_status'] ?? '')
+                                                  .toString()
+                                                  .trim()
+                                                  .toLowerCase() ==
+                                              'pending')
                                         Row(
                                           children: [
                                             Expanded(

@@ -124,19 +124,45 @@ class RatingsService {
 
     final residentId = (att['resident_id'] as num).toInt();
     final providerUserId = (att['provider_user_id'] as num).toInt();
+    final deliveryDate = (att['delivery_date'] ?? '').toString();
+    final requestId = (att['request_id'] as num).toInt();
+
+    // If a resident-to-resident sharing arrangement was Accepted for this exact
+    // delivery date, the actual recipient (R2) is the resident who received the
+    // delivery and is eligible to rate the provider; R1 is not.
+    final sharedRows = db.select(
+      '''
+      SELECT rna.recipient_user_id
+      FROM ResidentNeighbourArrangements rna
+      INNER JOIN Users u_req ON rna.requester_user_id = u_req.user_id
+      WHERE rna.service_request_id = ?
+        AND substr(rna.service_date, 1, 10) = ?
+        AND rna.status = 'Accepted'
+        AND UPPER(u_req.role) = 'RESIDENT'
+      ORDER BY rna.arrangement_id DESC
+      LIMIT 1;
+      ''',
+      [requestId, deliveryDate],
+    );
+    final actualRecipientUserId = sharedRows.isNotEmpty
+        ? (sharedRows.first['recipient_user_id'] as num).toInt()
+        : residentId;
+
     late String raterRole;
     late int rateeUserId;
 
-    if (residentId == raterUserId) {
+    if (actualRecipientUserId == raterUserId) {
       raterRole = 'RESIDENT';
       rateeUserId = providerUserId;
     } else if (providerUserId == raterUserId) {
       raterRole = 'PROVIDER';
-      rateeUserId = residentId;
+      rateeUserId = actualRecipientUserId;
     } else {
-      return const LocalResponse(403, {
+      return LocalResponse(403, {
         'success': false,
-        'message': 'Unauthorized: You are not a participant in this delivery.',
+        'message': (residentId == raterUserId && actualRecipientUserId != residentId)
+            ? 'This shared delivery was received by another resident, so only the recipient can rate it.'
+            : 'Unauthorized: You are not a participant in this delivery.',
       });
     }
 

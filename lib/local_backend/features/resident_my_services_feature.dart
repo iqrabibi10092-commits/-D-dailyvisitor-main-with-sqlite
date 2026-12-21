@@ -4,6 +4,7 @@ import 'package:sqlite3/sqlite3.dart';
 
 import '../api_router.dart';
 import '../features/attendance_tracking_feature.dart';
+import '../features/provider_services_feature.dart';
 import '../features/temporary_pause_rules.dart';
 import '../helpers/app_helpers.dart';
 import '../helpers/date_and_sharing_helpers.dart';
@@ -26,6 +27,7 @@ class ResidentMyServicesHandler {
     required Map<String, String> query,
   }) {
     AttendanceService.processExpiredConfirmations(db);
+    ProviderHandler.finalizeDueScheduledEndings(db);
 
     final residentId = paramResidentId ?? int.tryParse(query['resident_id'] ?? '');
     if (residentId == null || residentId <= 0) {
@@ -790,6 +792,20 @@ class ResidentMyServicesHandler {
       s['today_attendance_id'] = att?['attendance_id'];
       s['today_attendance_status'] = att?['attendance_status'] ?? 'Scheduled';
       final attId = att?['attendance_id'];
+      // Determine whether this resident is the actual recipient for today's
+      // occurrence (R2 for accepted shared deliveries; R1 for normal dates).
+      final todayArrs = (rnaByRequestMap[s['request_id']] ?? const [])
+          .where((rna) =>
+              (rna['status'] ?? '').toString() == 'Accepted' &&
+              (rna['service_date'] ?? '').toString() == todayYmd)
+          .toList();
+      final acceptedRecipientId = todayArrs.isNotEmpty
+          ? (todayArrs.first['recipient_user_id'] as num?)?.toInt()
+          : null;
+      final isActualRecipientToday = acceptedRecipientId != null
+          ? acceptedRecipientId == residentId
+          : !isSharedItem;
+      s['today_can_rate'] = isActualRecipientToday;
       if (attId != null) {
         final myR = db.select(
           '''

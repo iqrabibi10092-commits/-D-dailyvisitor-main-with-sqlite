@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../../models/resident_service_model.dart';
+import '../../services/ad_feature_config.dart';
 import '../../services/api_service.dart';
 import '../../services/app_clock_service.dart';
 import '../../services/global.dart';
@@ -10,11 +12,13 @@ import '../common/profile_screen.dart';
 import '../../widgets/app_clock_chip.dart';
 import '../../widgets/delivery_confirmation_card.dart';
 import '../../widgets/profile_avatar.dart';
+import '../../widgets/promoted_service_card.dart';
 import '../../widgets/rating_dialog.dart';
 import '../../widgets/text_input_dialog.dart';
 import 'resident_calendar_payment.dart';
 import 'resident_location.dart';
 import 'resident_notifications.dart';
+import 'resident_search_providers.dart';
 import 'resident_service_details.dart';
 import 'resident_services.dart';
 import 'resident_shift_deliveries.dart';
@@ -53,6 +57,9 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
   int unreadNotificationCount = 0;
   List<Map<String, dynamic>> pendingConfirmations = [];
   final Set<String> _confirmingKeys = <String>{};
+  List<Map<String, dynamic>> _promotedAds = [];
+  final Set<int> _countedAdIdsThisScreen = <int>{};
+  final Set<String> _expandedAddressKeys = <String>{};
 
   @override
   void initState() {
@@ -62,6 +69,7 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
     loadResidentServices();
     loadUnreadNotificationCount();
     loadPendingConfirmations();
+    _loadPromotedAds();
   }
 
   @override
@@ -75,7 +83,83 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
     loadResidentServices();
     loadUnreadNotificationCount();
     loadPendingConfirmations();
+    _loadPromotedAds();
     setState(() {});
+  }
+
+  Future<void> _loadPromotedAds() async {
+    if (!isAdsFeatureEnabled) {
+      if (mounted) setState(() => _promotedAds = []);
+      return;
+    }
+    final residentId = currentUser?.userId;
+    if (residentId == null) return;
+    try {
+      final getter = widget.apiGet ??
+          (e, {queryParameters}) =>
+              ApiService.get(e, queryParameters: queryParameters);
+      final res = await getter(
+        '/api/ads/eligible',
+        queryParameters: {'resident_id': '$residentId'},
+      );
+      if (!mounted) return;
+      final list = res is Map && res['ads'] is List
+          ? (res['ads'] as List)
+              .whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList()
+          : <Map<String, dynamic>>[];
+      setState(() => _promotedAds = list);
+    } catch (_) {
+      // Non-blocking: ads should never break the Resident Dashboard.
+    }
+  }
+
+  Future<void> _recordPromotedAdView(Map<String, dynamic> ad) async {
+    final adId = int.tryParse((ad['ad_request_id'] ?? '').toString());
+    final residentId = currentUser?.userId;
+    if (adId == null || residentId == null || !isAdsFeatureEnabled) return;
+    if (_countedAdIdsThisScreen.contains(adId)) return;
+    _countedAdIdsThisScreen.add(adId);
+    try {
+      final poster = widget.apiPost ??
+          (e, {body, headers}) =>
+              ApiService.post(e, body: body, headers: headers);
+      await poster(
+        '/api/ads/requests/$adId/view',
+        body: {'resident_user_id': residentId},
+        headers: {'x-user-id': '$residentId'},
+      );
+    } catch (_) {
+      // Ignore view-count logging failures silently.
+    }
+  }
+
+  void _openPromotedService(Map<String, dynamic> ad) {
+    final subId = int.tryParse((ad['subservice_id'] ?? '').toString()) ?? 0;
+    final svcName = (ad['service_name'] ?? 'Service').toString();
+    final subName = (ad['subservice_name'] ?? svcName).toString();
+    final provName = (ad['provider_name'] ?? 'Provider').toString();
+    final price = (ad['unit_price'] ?? '0').toString();
+    final serviceModel = ResidentServiceModel(
+      serviceName: svcName,
+      providerName: provName,
+      subserviceId: subId,
+      subService: subName,
+      serviceType: 'Regular',
+      repeatType: 'Weekly',
+      schedule: const [],
+      days: const [],
+      extraServices: const [],
+      price: price,
+      status: 'Active',
+    );
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => ResidentSearchProviders(service: serviceModel),
+      ),
+    );
   }
 
   final Set<int> _holdingRequestIds = <int>{};
@@ -890,7 +974,9 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
                     borderRadius: BorderRadius.circular(12),
                   ),
                   child: Text(
-                    '${todayOccurrences.length} Scheduled',
+                    todayOccurrences.length == 1
+                        ? '1 Delivery'
+                        : '${todayOccurrences.length} Deliveries',
                     style: TextStyle(
                       fontSize: 12,
                       fontWeight: FontWeight.bold,
@@ -1047,6 +1133,31 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
             )
           else
             _buildShiftWiseResidentSections(),
+          if (isAdsFeatureEnabled && _promotedAds.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Promoted Services Nearby',
+                    style: TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.bold,
+                      color: Color(0xFF1E293B),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  for (final ad in _promotedAds)
+                    PromotedServiceCard(
+                      key: ValueKey('dash_ad_${ad['ad_request_id']}'),
+                      ad: ad,
+                      onBecameVisible: () => _recordPromotedAdView(ad),
+                      onViewService: () => _openPromotedService(ad),
+                    ),
+                ],
+              ),
+            ),
         ],
       ),
     );
@@ -1653,26 +1764,37 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
               color: backgroundColor,
               borderRadius: const BorderRadius.vertical(top: Radius.circular(13)),
             ),
-            child: Row(
+            child: Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              runSpacing: 6,
+              spacing: 8,
               children: [
-                Container(
-                  padding: const EdgeInsets.all(5),
-                  decoration: BoxDecoration(
-                    color: Colors.white,
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: Icon(icon, color: iconColor, size: 18),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    "$title — $count $serviceWord",
-                    style: const TextStyle(
-                      fontSize: 14.5,
-                      fontWeight: FontWeight.bold,
-                      color: Color(0xFF0F172A),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.all(5),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Icon(icon, color: iconColor, size: 18),
                     ),
-                  ),
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: Text(
+                        "$title — $count $serviceWord",
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.bold,
+                          color: Color(0xFF0F172A),
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
                 InkWell(
                   onTap: () => _openViewAllForShift(title, shiftKey, servicesList),
@@ -1682,12 +1804,16 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        Text(
-                          "View All $shiftKey",
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.bold,
-                            color: Colors.blue.shade800,
+                        Flexible(
+                          child: Text(
+                            "View All $shiftKey",
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.bold,
+                              color: Colors.blue.shade800,
+                            ),
                           ),
                         ),
                         const SizedBox(width: 2),
@@ -1796,14 +1922,27 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
     final todayMyRating = serviceData?['today_my_rating'] is Map
         ? Map<String, dynamic>.from(serviceData!['today_my_rating'] as Map)
         : null;
+    final hasManualTodayRating = todayMyRating != null &&
+        !(todayMyRating['comment'] ?? '')
+            .toString()
+            .startsWith('Auto-feedback:');
+    final canRateAsRecipient = serviceData?['today_can_rate'] != false;
     final canRateToday = !isExtra &&
+        canRateAsRecipient &&
+        !hasManualTodayRating &&
         todayAttId != null &&
-        (todayAttStatus == 'Awaiting Resident' ||
-            todayAttStatus == 'Confirmed' ||
-            todayAttStatus == 'Auto-confirmed');
+        (todayAttStatus == 'Confirmed' || todayAttStatus == 'Auto-confirmed');
     final themeColor = ServiceScheduleHelper.getServiceColor(serviceName);
     final iconData = ServiceScheduleHelper.getServiceIcon(serviceName);
     final displayName = subserviceName.isNotEmpty ? subserviceName : serviceName;
+    final rawExtraItems = item['extra_items'];
+    final extraItems = rawExtraItems is List
+        ? rawExtraItems
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList()
+        : <Map<String, dynamic>>[];
+    final isGroupedRegularExtra = !isExtra && extraItems.isNotEmpty;
 
     // Delivery status
     final rawStatus = (item['delivery_status'] ?? item['status'] ?? 'Active').toString().trim();
@@ -1841,7 +1980,12 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
       statusBorderColor = const Color(0xFFFDE68A);
     }
 
-    // Short address
+    final isFinalTodayDelivery = todayVisitStatus == 'completed' ||
+        statusLower == 'completed' ||
+        todayAttStatus == 'Confirmed' ||
+        todayAttStatus == 'Auto-confirmed' ||
+        todayAttStatus == 'Awaiting Resident' ||
+        todayAttStatus == 'Disputed';
     String shortAddress = (item['address'] ?? '').toString().trim();
     if (shortAddress.isEmpty) {
       final savedAddr = _formatSavedAddress(savedLocationData);
@@ -1905,24 +2049,24 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    // Title and Badges Row
-                    Row(
-                      crossAxisAlignment: CrossAxisAlignment.center,
+                    // Title and wrapping badges (prevents horizontal overflow on narrow screens)
+                    Text(
+                      displayName,
+                      style: const TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.bold,
+                        color: Color(0xFF0F172A),
+                      ),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    const SizedBox(height: 5),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
-                        Expanded(
-                          child: Text(
-                            displayName,
-                            style: const TextStyle(
-                              fontSize: 15,
-                              fontWeight: FontWeight.bold,
-                              color: Color(0xFF0F172A),
-                            ),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        ),
-                        if (isExtra) ...[
-                          const SizedBox(width: 6),
+                        if (isExtra)
                           Container(
                             padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
                             decoration: BoxDecoration(
@@ -1939,10 +2083,7 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
                               ),
                             ),
                           ),
-                          const SizedBox(width: 4),
-                        ],
-                        if (isShared) ...[
-                          const SizedBox(width: 6),
+                        if (isShared)
                           Container(
                             padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
                             decoration: BoxDecoration(
@@ -1961,9 +2102,7 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
                               ),
                             ),
                           ),
-                          const SizedBox(width: 4),
-                        ],
-                        if (isTodayDelayed) ...[
+                        if (isTodayDelayed)
                           Container(
                             padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
                             decoration: BoxDecoration(
@@ -1982,8 +2121,6 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
                               ),
                             ),
                           ),
-                          const SizedBox(width: 4),
-                        ],
                         if (isTodayStopped)
                           Container(
                             padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
@@ -2075,7 +2212,7 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
                               ),
                             ],
                           ),
-                        if (quantity.isNotEmpty)
+                        if (quantity.isNotEmpty && !isGroupedRegularExtra)
                           Container(
                             padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
                             decoration: BoxDecoration(
@@ -2106,29 +2243,69 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
                       ],
                     ),
 
-                    // Short address row
+                    // Address row (tap to expand/collapse full delivery address)
                     if (shortAddress.isNotEmpty) ...[
                       const SizedBox(height: 5),
-                      Row(
-                        children: [
-                          Icon(
-                            Icons.location_on_outlined,
-                            size: 13,
-                            color: Colors.blueGrey.shade400,
-                          ),
-                          const SizedBox(width: 4),
-                          Expanded(
-                            child: Text(
-                              shortAddress,
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                color: Colors.grey.shade600,
+                      Builder(
+                        builder: (context) {
+                          final addressKey =
+                              '${item['request_id'] ?? ''}_${item['shift'] ?? ''}_${isExtra ? 'extra' : 'reg'}';
+                          final isAddressExpanded =
+                              _expandedAddressKeys.contains(addressKey);
+                          return InkWell(
+                            borderRadius: BorderRadius.circular(6),
+                            onTap: () {
+                              setState(() {
+                                if (isAddressExpanded) {
+                                  _expandedAddressKeys.remove(addressKey);
+                                } else {
+                                  _expandedAddressKeys.add(addressKey);
+                                }
+                              });
+                            },
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 2),
+                              child: Row(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Padding(
+                                    padding: const EdgeInsets.only(top: 1),
+                                    child: Icon(
+                                      Icons.location_on_outlined,
+                                      size: 13,
+                                      color: Colors.blueGrey.shade400,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 4),
+                                  Expanded(
+                                    child: Text(
+                                      shortAddress,
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        color: Colors.grey.shade600,
+                                      ),
+                                      maxLines: isAddressExpanded ? null : 1,
+                                      overflow: isAddressExpanded
+                                          ? TextOverflow.visible
+                                          : TextOverflow.ellipsis,
+                                    ),
+                                  ),
+                                  if (shortAddress.length > 20 ||
+                                      isAddressExpanded) ...[
+                                    const SizedBox(width: 2),
+                                    Icon(
+                                      isAddressExpanded
+                                          ? Icons.keyboard_arrow_up_rounded
+                                          : Icons.keyboard_arrow_down_rounded,
+                                      size: 16,
+                                      color: Colors.blueGrey.shade400,
+                                    ),
+                                  ],
+                                ],
                               ),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
                             ),
-                          ),
-                        ],
+                          );
+                        },
                       ),
                     ],
                     if (isShared) ...[
@@ -2188,7 +2365,148 @@ class _ResidentDashboardState extends State<ResidentDashboard> {
                         ),
                       ),
                     ],
-                    if (!isExtra && !isShared && serviceData != null && serviceData['request_id'] != null) ...[
+                    if (isGroupedRegularExtra) ...[
+                      const SizedBox(height: 8),
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 7,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.orange.shade50,
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: Colors.orange.shade200),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            if (quantity.isNotEmpty)
+                              Wrap(
+                                spacing: 6,
+                                runSpacing: 2,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                children: [
+                                  const Text(
+                                    'Regular:',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                      color: Color(0xFF334155),
+                                    ),
+                                  ),
+                                  Text(
+                                    quantity,
+                                    style: const TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.bold,
+                                      color: Color(0xFF0F172A),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            for (final rawEx in extraItems) ...[
+                              if (quantity.isNotEmpty) const SizedBox(height: 4),
+                              Builder(
+                                builder: (context) {
+                                  final exQty = (rawEx['quantity'] ?? '')
+                                      .toString()
+                                      .trim();
+                                  final exStatus = (rawEx['delivery_status'] ??
+                                          rawEx['status'] ??
+                                          '')
+                                      .toString()
+                                      .trim();
+                                  final exLower = exStatus.toLowerCase();
+                                  Color exBg = const Color(0xFFFFEDD5);
+                                  Color exFg = Colors.deepOrange.shade800;
+                                  Color exBorder = Colors.orange.shade200;
+                                  if (exLower == 'completed' ||
+                                      exLower == 'active' ||
+                                      exLower == 'accepted') {
+                                    exBg = const Color(0xFFDCFCE7);
+                                    exFg = const Color(0xFF15803D);
+                                    exBorder = const Color(0xFF86EFAC);
+                                  } else if (exLower == 'arrived') {
+                                    exBg = const Color(0xFFEDE9FE);
+                                    exFg = const Color(0xFF6D28D9);
+                                    exBorder = const Color(0xFFC4B5FD);
+                                  } else if (exLower == 'pending') {
+                                    exBg = const Color(0xFFFEF3C7);
+                                    exFg = const Color(0xFFB45309);
+                                    exBorder = const Color(0xFFFDE68A);
+                                  } else if (exLower == 'rejected' ||
+                                      exLower == 'cancelled' ||
+                                      exLower == 'unable' ||
+                                      exLower == 'stopped') {
+                                    exBg = const Color(0xFFFEE2E2);
+                                    exFg = const Color(0xFFB91C1C);
+                                    exBorder = const Color(0xFFFCA5A5);
+                                  }
+                                  final exQtyLabel = (exQty.isEmpty ||
+                                          exQty.toLowerCase() == 'extra service')
+                                      ? 'Extra'
+                                      : exQty;
+                                  return Wrap(
+                                    spacing: 6,
+                                    runSpacing: 4,
+                                    crossAxisAlignment:
+                                        WrapCrossAlignment.center,
+                                    children: [
+                                      Text(
+                                        exQtyLabel == 'Extra'
+                                            ? 'Extra'
+                                            : 'Extra:',
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w600,
+                                          color: Colors.deepOrange.shade800,
+                                        ),
+                                      ),
+                                      if (exQtyLabel != 'Extra')
+                                        Text(
+                                          exQtyLabel,
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.bold,
+                                            color: Colors.deepOrange.shade900,
+                                          ),
+                                        ),
+                                      if (exStatus.isNotEmpty)
+                                        Container(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 6,
+                                            vertical: 1.5,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: exBg,
+                                            borderRadius:
+                                                BorderRadius.circular(6),
+                                            border: Border.all(color: exBorder),
+                                          ),
+                                          child: Text(
+                                            exStatus,
+                                            style: TextStyle(
+                                              fontSize: 10,
+                                              fontWeight: FontWeight.bold,
+                                              color: exFg,
+                                            ),
+                                          ),
+                                        ),
+                                    ],
+                                  );
+                                },
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                    ],
+                    if (!isExtra &&
+                        !isShared &&
+                        !isFinalTodayDelivery &&
+                        serviceData != null &&
+                        serviceData['request_id'] != null) ...[
                       const SizedBox(height: 8),
                       if (isTodayStopped && stopReason.isNotEmpty) ...[
                         Text(

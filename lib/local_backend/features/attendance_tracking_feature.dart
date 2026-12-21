@@ -700,24 +700,56 @@ class AttendanceService {
         srRow['resident_id'] as int?,
         srRow['provider_user_id'] as int?,
       );
-      final targets = <int>{srRow['resident_id'] as int};
-      if (altCompInfo.hasAlternateRecipient &&
-          altCompInfo.alternateRecipientUserId != null) {
-        targets.add(altCompInfo.alternateRecipientUserId!);
-      }
+      final splitRecipients =
+          AlternateAssignmentHelper.resolveAllSplitRecipientsForDate(
+        parsed,
+        dateStr,
+      );
+      if (splitRecipients.isNotEmpty) {
+        // Split Service rule: notify ONLY the split Alternates, each with
+        // their OWN allocated quantity. Original Resident must NOT receive
+        // delivery completion notifications.
+        for (final splitEntry in splitRecipients) {
+          final targetUid = int.tryParse(
+            (splitEntry['recipient_user_id'] ?? '').toString(),
+          );
+          if (targetUid == null || targetUid <= 0) continue;
+          final allocQty = (splitEntry['quantity'] ?? '').toString().trim();
+          final qtyLabel = allocQty.isNotEmpty
+              ? allocQty
+              : '${pricing['quantity']} ${pricing['priceUnit']}';
+          _insertNotificationIfMissing(
+            txDb,
+            userId: targetUid,
+            senderUserId: provUserId,
+            requestId: reqId,
+            deliveryDate: dateStr,
+            type: 'ServiceCompleted',
+            title: 'Confirm Delivery Received',
+            message:
+                '${srRow['provider_name']} marked $serviceDisplay ($qtyLabel) complete for $dateStr. Please confirm Delivered or Not Delivered within 24 hours.',
+          );
+        }
+      } else {
+        final targets = <int>{srRow['resident_id'] as int};
+        if (altCompInfo.hasAlternateRecipient &&
+            altCompInfo.alternateRecipientUserId != null) {
+          targets.add(altCompInfo.alternateRecipientUserId!);
+        }
 
-      for (final targetUid in targets) {
-        _insertNotificationIfMissing(
-          txDb,
-          userId: targetUid,
-          senderUserId: provUserId,
-          requestId: reqId,
-          deliveryDate: dateStr,
-          type: 'ServiceCompleted',
-          title: 'Confirm Delivery Received',
-          message:
-              '${srRow['provider_name']} marked $serviceDisplay (${pricing['quantity']} ${pricing['priceUnit']}) complete for $dateStr. Please confirm Delivered or Not Delivered within 24 hours.',
-        );
+        for (final targetUid in targets) {
+          _insertNotificationIfMissing(
+            txDb,
+            userId: targetUid,
+            senderUserId: provUserId,
+            requestId: reqId,
+            deliveryDate: dateStr,
+            type: 'ServiceCompleted',
+            title: 'Confirm Delivery Received',
+            message:
+                '${srRow['provider_name']} marked $serviceDisplay (${pricing['quantity']} ${pricing['priceUnit']}) complete for $dateStr. Please confirm Delivered or Not Delivered within 24 hours.',
+          );
+        }
       }
 
       return {

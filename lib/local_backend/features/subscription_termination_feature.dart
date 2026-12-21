@@ -1,4 +1,4 @@
-﻿import 'dart:convert';
+import 'dart:convert';
 
 import 'package:sqlite3/sqlite3.dart';
 
@@ -321,6 +321,24 @@ class SubscriptionTerminationHandler {
       final todayStr = AppClockHelper.getAppTodayDateString(txDb);
       final nowIso = DateTime.now().toUtc().toIso8601String();
 
+      final parsed = JsonScheduleHelper.parseSelectedDaysSafe(termRow['selected_days']);
+      final existingLc = parsed['subscription_lifecycle'] is Map
+          ? Map<String, dynamic>.from(parsed['subscription_lifecycle'] as Map)
+          : <String, dynamic>{};
+      final existingSrStatus =
+          (termRow['request_status'] ?? '').toString().trim().toUpperCase();
+      if (existingSrStatus == 'TERMINATED' ||
+          existingSrStatus == 'CANCELLED' ||
+          existingSrStatus == 'CANCELED' ||
+          existingSrStatus == 'REJECTED' ||
+          (existingLc['state'] ?? '').toString() == 'Ended') {
+        return const LocalResponse(409, {
+          'success': false,
+          'message':
+              'This subscription has already ended and cannot be altered by an older termination request.',
+        });
+      }
+
       txDb.execute(
         '''
         UPDATE SubscriptionTerminationRequests
@@ -329,11 +347,6 @@ class SubscriptionTerminationHandler {
         ''',
         [newTermStatus, nowIso, currentUserId, terminationId],
       );
-
-      final parsed = JsonScheduleHelper.parseSelectedDaysSafe(termRow['selected_days']);
-      final existingLc = parsed['subscription_lifecycle'] is Map
-          ? Map<String, dynamic>.from(parsed['subscription_lifecycle'] as Map)
-          : <String, dynamic>{};
 
       if (isApprove) {
         parsed['subscription_lifecycle'] = {

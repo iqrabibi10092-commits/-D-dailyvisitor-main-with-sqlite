@@ -5,6 +5,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:sqlite3/sqlite3.dart';
 
+import '../services/ad_feature_config.dart';
 import 'helpers/app_helpers.dart';
 
 /// Centralized SQLite database manager for Daily Visitor's local Dart backend.
@@ -17,7 +18,7 @@ class LocalDatabaseManager {
 
   static final LocalDatabaseManager instance = LocalDatabaseManager._();
 
-  static const int currentSchemaVersion = 2;
+  static const int currentSchemaVersion = 4;
   static const String dbFileName = 'daily_visitor.db';
 
   Database? _db;
@@ -33,7 +34,12 @@ class LocalDatabaseManager {
   /// storage/permission errors surface to the UI instead of silently creating
   /// an ephemeral in-memory database.
   Future<Database> getDatabase({bool allowInMemoryFallback = false}) async {
-    if (_db != null) return _db!;
+    if (_db != null) {
+      // Ensure pending migrations or missing wallet tables are applied even if
+      // the app was hot-reloaded while an older DB connection remained open.
+      _ensureLatestMigrations(_db!);
+      return _db!;
+    }
     try {
       final docsDir = await getApplicationDocumentsDirectory();
       LocalMediaHelper.setCachedDocsDir(docsDir.path);
@@ -66,7 +72,7 @@ class LocalDatabaseManager {
       file.parent.createSync(recursive: true);
     }
     final db = sqlite3.open(path);
-    _configureAndMigrate(db);
+    _configureAndMigrate(db, isInMemory: false);
     _db = db;
     _dbPath = path;
     return db;
@@ -76,7 +82,7 @@ class LocalDatabaseManager {
   Database openInMemory() {
     close();
     final db = sqlite3.openInMemory();
-    _configureAndMigrate(db);
+    _configureAndMigrate(db, isInMemory: true);
     _db = db;
     _dbPath = ':memory:';
     return db;
@@ -89,17 +95,36 @@ class LocalDatabaseManager {
     _dbPath = null;
   }
 
-  void _configureAndMigrate(Database db) {
+  bool _tableExists(Database db, String tableName) {
+    final rows = db.select(
+      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1;",
+      [tableName],
+    );
+    return rows.isNotEmpty;
+  }
+
+  bool _indexExists(Database db, String indexName) {
+    final rows = db.select(
+      "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ? LIMIT 1;",
+      [indexName],
+    );
+    return rows.isNotEmpty;
+  }
+
+  void _configureAndMigrate(Database db, {bool isInMemory = false}) {
     db.execute('PRAGMA foreign_keys = ON;');
     db.execute('PRAGMA busy_timeout = 5000;');
-    if (_dbPath != ':memory:') {
+    if (!isInMemory) {
       try {
         db.execute('PRAGMA journal_mode = WAL;');
       } catch (_) {
         // Ignore if WAL is unsupported in memory or restricted FS
       }
     }
+    _ensureLatestMigrations(db);
+  }
 
+  void _ensureLatestMigrations(Database db) {
     final versionRes = db.select('PRAGMA user_version;');
     final currentVersion = (versionRes.first['user_version'] as int?) ?? 0;
 
@@ -110,6 +135,255 @@ class LocalDatabaseManager {
     if (currentVersion < 2) {
       _migrateV2HashExistingPasswords(db);
       db.execute('PRAGMA user_version = 2;');
+    }
+    if (currentVersion < 3) {
+      _migrateV3AdvertisementsAndAdmin(db);
+      db.execute('PRAGMA user_version = 3;');
+    }
+    final walletSchemaMissing = !_tableExists(db, 'VirtualWallets') ||
+        !_tableExists(db, 'VirtualWalletTransactions') ||
+        !_indexExists(db, 'idx_wallet_txn_unique_payment_type');
+    if (currentVersion < 4 || walletSchemaMissing) {
+      _migrateV4VirtualWallet(db);
+      if (currentVersion < 4) {
+        db.execute('PRAGMA user_version = 4;');
+      }
+    }
+  }
+
+  /// Non-destructive v4 migration: adds local offline Virtual Wallet tables
+  /// for Provider advertisement payments. Does NOT alter or charge any existing
+  /// users, service billing, advertisement requests, or older payment records.
+  void _migrateV4VirtualWallet(Database db) {
+    db.execute('PRAGMA foreign_keys = OFF;');
+    db.execute('BEGIN IMMEDIATE;');
+    try {
+      db.execute('''
+        CREATE TABLE IF NOT EXISTS VirtualWallets (
+          wallet_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id INTEGER NOT NULL UNIQUE,
+          balance REAL NOT NULL DEFAULT 0 CHECK (balance >= 0),
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY (user_id) REFERENCES Users(user_id)
+        );
+      ''');
+
+      db.execute('''
+        CREATE TABLE IF NOT EXISTS VirtualWalletTransactions (
+          txn_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id INTEGER NOT NULL,
+          ad_request_id INTEGER,
+          ad_payment_id INTEGER,
+          txn_type TEXT NOT NULL CHECK (txn_type IN ('TOP_UP', 'AD_PAYMENT_HOLD', 'AD_PAYMENT_REFUND')),
+          amount REAL NOT NULL CHECK (amount > 0),
+          balance_after REAL NOT NULL CHECK (balance_after >= 0),
+          note TEXT,
+          created_at TEXT NOT NULL,
+          FOREIGN KEY (user_id) REFERENCES Users(user_id),
+          FOREIGN KEY (ad_request_id) REFERENCES AdvertisementRequests(ad_request_id),
+          FOREIGN KEY (ad_payment_id) REFERENCES AdvertisementPayments(ad_payment_id)
+        );
+      ''');
+
+      db.execute('''
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_wallet_txn_unique_payment_type
+        ON VirtualWalletTransactions (ad_payment_id, txn_type)
+        WHERE ad_payment_id IS NOT NULL;
+      ''');
+
+      final fkErrors = db.select('PRAGMA foreign_key_check;');
+      if (fkErrors.isNotEmpty) {
+        throw StateError('Foreign key violation during v4 migration: $fkErrors');
+      }
+      db.execute('COMMIT;');
+    } catch (e) {
+      try {
+        db.execute('ROLLBACK;');
+      } catch (_) {}
+      rethrow;
+    } finally {
+      db.execute('PRAGMA foreign_keys = ON;');
+    }
+  }
+
+  /// Non-destructive migration v3:
+  /// 1. Expands Users.role CHECK constraint to allow 'ADMIN' (preserving all rows).
+  /// 2. Expands Notifications.notification_type CHECK constraint for ad events (preserving all rows).
+  /// 3. Creates AdSettings, AdvertisementRequests, AdvertisementPayments, AdvertisementDailyViews.
+  /// 4. Seeds the single local FYP demo Admin account (idempotent).
+  void _migrateV3AdvertisementsAndAdmin(Database db) {
+    db.execute('PRAGMA foreign_keys = OFF;');
+    db.execute('BEGIN IMMEDIATE;');
+    try {
+      // 1. Rebuild Users table to allow ADMIN role without losing any existing users.
+      db.execute('''
+        CREATE TABLE Users_v3 (
+          user_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_name TEXT NOT NULL,
+          user_email TEXT NOT NULL UNIQUE,
+          user_password TEXT NOT NULL,
+          gender TEXT,
+          contact_no TEXT,
+          role TEXT NOT NULL CHECK (UPPER(role) IN ('RESIDENT', 'PROVIDER', 'ADMIN')),
+          service_name TEXT,
+          user_image TEXT
+        );
+      ''');
+      db.execute('''
+        INSERT INTO Users_v3 (
+          user_id, user_name, user_email, user_password, gender, contact_no, role, service_name, user_image
+        )
+        SELECT user_id, user_name, user_email, user_password, gender, contact_no, role, service_name, user_image
+        FROM Users;
+      ''');
+      db.execute('DROP TABLE Users;');
+      db.execute('ALTER TABLE Users_v3 RENAME TO Users;');
+
+      // 2. Rebuild Notifications table to allow Advertisement notification types.
+      db.execute('''
+        CREATE TABLE Notifications_v3 (
+          notification_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id INTEGER NOT NULL,
+          request_id INTEGER,
+          friend_request_id INTEGER,
+          notification_type TEXT NOT NULL CHECK (
+            notification_type IN (
+              'FriendAccepted', 'FriendRequest',
+              'RequestPending', 'RequestAccepted', 'RequestRejected',
+              'ExtraServiceDateCancelled', 'ExtraCancelled',
+              'ServiceStarted', 'ServiceArrived', 'ServiceCompleted', 'ServiceUnable',
+              'ServicePaused', 'ServiceResumed',
+              'AlternativeCancelled', 'AlternativeRejected', 'AlternativeAccepted',
+              'AlternativeAssigned', 'AlternativeProposed', 'AlternativeExpired',
+              'ResidentMessage', 'ResidentMessageSent',
+              'ProviderNear', 'ProviderLeft',
+              'TerminationRequested', 'TerminationApproved', 'TerminationRejected',
+              'AttendanceConfirmed', 'AttendanceDisputed', 'AttendanceAutoConfirmed',
+              'AdRequestSubmitted', 'AdPaymentRequested', 'AdPaymentSubmitted',
+              'AdActivated', 'AdRejected', 'AdPaymentRejected'
+            )
+          ),
+          title TEXT NOT NULL,
+          message TEXT NOT NULL,
+          is_read INTEGER NOT NULL DEFAULT 0 CHECK (is_read IN (0, 1)),
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          service_date TEXT,
+          sender_user_id INTEGER,
+          related_notification_id INTEGER,
+          FOREIGN KEY (user_id) REFERENCES Users(user_id)
+        );
+      ''');
+      db.execute('''
+        INSERT INTO Notifications_v3 (
+          notification_id, user_id, request_id, friend_request_id, notification_type,
+          title, message, is_read, created_at, service_date, sender_user_id, related_notification_id
+        )
+        SELECT
+          notification_id, user_id, request_id, friend_request_id, notification_type,
+          title, message, is_read, created_at, service_date, sender_user_id, related_notification_id
+        FROM Notifications;
+      ''');
+      db.execute('DROP TABLE Notifications;');
+      db.execute('ALTER TABLE Notifications_v3 RENAME TO Notifications;');
+
+      // 3. New advertisement tables (kept strictly separate from normal Payments/billing).
+      db.execute('''
+        CREATE TABLE IF NOT EXISTS AdSettings (
+          settings_id INTEGER PRIMARY KEY CHECK (settings_id = 1),
+          price_per_day REAL,
+          daily_display_limit INTEGER NOT NULL DEFAULT 2 CHECK (daily_display_limit >= 1),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_by_admin_id INTEGER,
+          FOREIGN KEY (updated_by_admin_id) REFERENCES Users(user_id)
+        );
+      ''');
+      db.execute('''
+        INSERT OR IGNORE INTO AdSettings (settings_id, price_per_day, daily_display_limit)
+        VALUES (1, NULL, 2);
+      ''');
+
+      db.execute('''
+        CREATE TABLE IF NOT EXISTS AdvertisementRequests (
+          ad_request_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          provider_user_id INTEGER NOT NULL,
+          provider_offering_id INTEGER NOT NULL,
+          subservice_id INTEGER NOT NULL,
+          duration_days INTEGER NOT NULL CHECK (duration_days >= 1),
+          rate_per_day_snapshot REAL NOT NULL CHECK (rate_per_day_snapshot > 0),
+          calculated_amount REAL NOT NULL CHECK (calculated_amount > 0),
+          final_amount REAL,
+          admin_message TEXT,
+          status TEXT NOT NULL DEFAULT 'Pending Admin Review',
+          activated_at TEXT,
+          expires_at TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+          FOREIGN KEY (provider_user_id) REFERENCES Users(user_id),
+          FOREIGN KEY (provider_offering_id) REFERENCES ServiceProviders(provider_id),
+          FOREIGN KEY (subservice_id) REFERENCES SubService(Id)
+        );
+      ''');
+
+      db.execute('''
+        CREATE TABLE IF NOT EXISTS AdvertisementPayments (
+          ad_payment_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          ad_request_id INTEGER NOT NULL,
+          provider_user_id INTEGER NOT NULL,
+          amount REAL NOT NULL CHECK (amount > 0),
+          payment_mode TEXT NOT NULL DEFAULT 'SIMULATED',
+          status TEXT NOT NULL DEFAULT 'Submitted',
+          admin_note TEXT,
+          submitted_at TEXT NOT NULL DEFAULT (datetime('now')),
+          reviewed_at TEXT,
+          FOREIGN KEY (ad_request_id) REFERENCES AdvertisementRequests(ad_request_id),
+          FOREIGN KEY (provider_user_id) REFERENCES Users(user_id)
+        );
+      ''');
+
+      db.execute('''
+        CREATE TABLE IF NOT EXISTS AdvertisementDailyViews (
+          view_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          ad_request_id INTEGER NOT NULL,
+          resident_user_id INTEGER NOT NULL,
+          view_date TEXT NOT NULL,
+          view_count INTEGER NOT NULL DEFAULT 0 CHECK (view_count >= 0),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+          UNIQUE (ad_request_id, resident_user_id, view_date),
+          FOREIGN KEY (ad_request_id) REFERENCES AdvertisementRequests(ad_request_id),
+          FOREIGN KEY (resident_user_id) REFERENCES Users(user_id)
+        );
+      ''');
+
+      // 4. Seed the fixed local FYP demo Admin account if not already present.
+      final existingAdmin = db.select(
+        'SELECT user_id FROM Users WHERE LOWER(user_email) = LOWER(?) LIMIT 1;',
+        [kFypDemoAdminEmail],
+      );
+      if (existingAdmin.isEmpty) {
+        final adminHash = PasswordHashHelper.hashPassword(kFypDemoAdminPassword);
+        db.execute(
+          '''
+          INSERT INTO Users (user_name, user_email, user_password, gender, contact_no, role)
+          VALUES ('Demo Admin', ?, ?, 'Other', '0000000000', 'ADMIN');
+          ''',
+          [kFypDemoAdminEmail, adminHash],
+        );
+      }
+
+      // Verify foreign keys after table rebuilds before committing.
+      final fkViolations = db.select('PRAGMA foreign_key_check;');
+      if (fkViolations.isNotEmpty) {
+        throw StateError('Foreign key check failed during v3 migration: $fkViolations');
+      }
+
+      db.execute('COMMIT;');
+    } catch (e) {
+      try {
+        db.execute('ROLLBACK;');
+      } catch (_) {}
+      rethrow;
+    } finally {
+      db.execute('PRAGMA foreign_keys = ON;');
     }
   }
 
@@ -651,6 +925,12 @@ class LocalDatabaseManager {
     'AppSettings',
     'ResidentOutOfStation',
     'ResidentGarbageSkipRequests',
+    'AdSettings',
+    'AdvertisementRequests',
+    'AdvertisementPayments',
+    'AdvertisementDailyViews',
+    'VirtualWallets',
+    'VirtualWalletTransactions',
   ];
 
   /// Exports the entire SQLite database as a JSON string for external backup
